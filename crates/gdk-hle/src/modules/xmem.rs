@@ -13,6 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
+use gdk_core::memory_trace::{self, Kind};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -219,6 +220,9 @@ pub extern "system" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+    }
+    if !at.is_null() {
+        memory_trace::record(Kind::VirtualAllocated, at as usize, size, kind.into(), flags);
     }
     if !at.is_null() && direct_metal {
         DIRECT_RESERVATIONS
@@ -576,7 +580,7 @@ struct Physical {
     /// every live number under this lock. `None` until then; from then on
     /// they hold [`Physical::next_page`]'s numbers too, so it gives none.
     free: Option<BTreeMap<usize, usize>>,
-    /// Metal serial that must complete before an unmapped physical slice
+    /// Metal submission token that must complete before an unmapped physical slice
     /// `(section_ptr, page_index)` is remapped or overwritten by DirectStorage.
     unmapped_until: HashMap<(usize, usize), u64>,
 }
@@ -610,6 +614,40 @@ impl Physical {
             self.next_page = PAGE_LIMIT;
         }
         take_run(self.free.as_mut()?, len)
+    }
+
+    /// Keep a pending unmap visible while callers wait outside the page
+    /// table lock. A later caller must wait for the GPU before reusing it too.
+    fn pending_unmap(&mut self, key: (usize, usize), completed: u64) -> u64 {
+        use std::collections::hash_map::Entry;
+        match self.unmapped_until.entry(key) {
+            Entry::Occupied(entry) if *entry.get() <= completed => {
+                entry.remove();
+                0
+            }
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(_) => 0,
+        }
+    }
+
+    /// Gather a write's slices and the latest GPU submission it must wait for.
+    fn write_runs(&mut self, pages: &[usize], completed: u64) -> Option<(Vec<(Slice, usize)>, u64)> {
+        let mut wait = 0;
+        let mut runs: Vec<(Slice, usize)> = Vec::new();
+        for page in pages {
+            let slice = self.pages.get(page)?.clone();
+            wait = wait.max(self.pending_unmap(slice.key(0), completed));
+            match runs.last_mut() {
+                Some((first, n))
+                    if Arc::ptr_eq(&first.section, &slice.section)
+                        && slice.index == first.index + *n =>
+                {
+                    *n += 1;
+                }
+                _ => runs.push((slice, 1)),
+            }
+        }
+        Some((runs, wait))
     }
 
     /// Forgets page `number`; once numbers are given again, it is free.
@@ -1001,31 +1039,18 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let mut wait_serial = 0u64;
-    let runs = {
-        let mut physical = physical();
-        let mut runs: Vec<(Slice, usize)> = Vec::new();
-        for page in pages {
-            let slice = physical.pages.get(page)?.clone();
-            if let Some(s) = physical.unmapped_until.remove(&slice.key(0)) {
-                wait_serial = wait_serial.max(s);
-            }
-            match runs.last_mut() {
-                Some((first, n))
-                    if Arc::ptr_eq(&first.section, &slice.section)
-                        && slice.index == first.index + *n =>
-                {
-                    *n += 1;
-                }
-                _ => runs.push((slice, 1)),
-            }
+    let mut completed = 0;
+    loop {
+        let (runs, wait) = physical().write_runs(pages, completed)?;
+        if wait == 0 {
+            return Some(runs);
         }
-        runs
-    };
-    if wait_serial != 0 {
-        gdk_gpu::metal_wait_serial(wait_serial);
+        if !gdk_gpu::metal_wait_serial(wait) {
+            return None;
+        }
+        // Refresh the page table after the wait in case a new unmap happened.
+        completed = wait;
     }
-    Some(runs)
 }
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
@@ -1042,6 +1067,13 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             return false;
         };
         let k = (n * PAGE - within).min(data.len() - done);
+        memory_trace::record(
+            Kind::StoragePhysicalWrite,
+            0,
+            k,
+            Arc::as_ptr(&slice.section) as u64,
+            (slice.index * PAGE + within) as u64,
+        );
         view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         (within, done) = (0, done + k);
     }
@@ -1089,9 +1121,18 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let view = View::map(slice, *n)?;
+    let within = offset % PAGE;
+    memory_trace::record(
+        Kind::StoragePhysicalWrite,
+        0,
+        len,
+        Arc::as_ptr(&slice.section) as u64,
+        (slice.index * PAGE + within) as u64,
+    );
     Some(PageWindow {
-        view: View::map(slice, *n)?,
-        within: offset % PAGE,
+        view,
+        within,
         len,
         pages: pages.get(offset / PAGE..(offset + len).div_ceil(PAGE)).unwrap_or(&[]).to_vec(),
     })
@@ -1107,6 +1148,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
+    let mut completed = 0;
     let mut physical = loop {
         let mut physical = physical();
         if !pages.is_null() {
@@ -1127,15 +1169,16 @@ pub extern "system" fn XMemMapPhysicalPages(
             // unmapped from an in-flight Metal submission.
             let mut wait_serial = 0u64;
             for page in pages {
-                if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0))
-                    && let Some(s) = physical.unmapped_until.remove(&key)
-                {
-                    wait_serial = wait_serial.max(s);
+                if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0)) {
+                    wait_serial = wait_serial.max(physical.pending_unmap(key, completed));
                 }
             }
             if wait_serial != 0 {
                 drop(physical);
-                gdk_gpu::metal_wait_serial(wait_serial);
+                if !gdk_gpu::metal_wait_serial(wait_serial) {
+                    return std::ptr::null_mut();
+                }
+                completed = wait_serial;
                 continue;
             }
         }
@@ -1271,6 +1314,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
+    let mut completed = 0;
     let mut physical = loop {
         let mut physical = physical();
         if from != 0
@@ -1288,15 +1332,16 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             // unmapped from an in-flight Metal submission.
             let mut wait_serial = 0u64;
             for k in (0..len).step_by(PAGE) {
-                if let Some(key) = key_at(&physical, from + k)
-                    && let Some(s) = physical.unmapped_until.remove(&key)
-                {
-                    wait_serial = wait_serial.max(s);
+                if let Some(key) = key_at(&physical, from + k) {
+                    wait_serial = wait_serial.max(physical.pending_unmap(key, completed));
                 }
             }
             if wait_serial != 0 {
                 drop(physical);
-                gdk_gpu::metal_wait_serial(wait_serial);
+                if !gdk_gpu::metal_wait_serial(wait_serial) {
+                    return false;
+                }
+                completed = wait_serial;
                 continue;
             }
         }
@@ -1435,14 +1480,17 @@ fn map_with_batch(
     tests::MAPS.with(|m| m.set(m.get() + 1));
     // Wait only if any of these exact physical pages was unmapped from a Metal
     // view whose GPU work has not yet finished.
-    let mut wait_serial = 0u64;
-    for k in 0..len / PAGE {
-        if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
-            wait_serial = wait_serial.max(s);
+    let wait = (0..len / PAGE)
+        .filter_map(|k| physical.unmapped_until.get(&slice.key(k)).copied())
+        .max()
+        .unwrap_or_default();
+    if wait != 0 {
+        if !gdk_gpu::metal_wait_serial(wait) {
+            return false;
         }
-    }
-    if wait_serial != 0 {
-        gdk_gpu::metal_wait_serial(wait_serial);
+        for k in 0..len / PAGE {
+            physical.unmapped_until.remove(&slice.key(k));
+        }
     }
     // Direct-mapped Metal physical reservation: remap the shared MTLBuffer
     // slice directly into the committed VA range with zero wineserver IPC.
@@ -1519,6 +1567,13 @@ fn map_with_batch(
             return false;
         }
     }
+    memory_trace::record(
+        Kind::PhysicalMapped,
+        base,
+        len,
+        Arc::as_ptr(&slice.section) as u64,
+        (slice.index * PAGE) as u64,
+    );
     // Register Metal wraps before `title_memory_remapped` notifies write-watch
     // trackers, so concurrent texture refreshes never treat newly mapped pages
     // as detached/unwrapped zeros.
@@ -1760,6 +1815,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             let lo = at.max(base);
             let hi = (at + size).min(end);
             let wait_serial = batch_wait_serial;
+            memory_trace::record(Kind::PhysicalUnmapping, lo, hi - lo, wait_serial.unwrap_or(0), 0);
             gdk_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -1849,6 +1905,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         if let Some(serial) = wait_serial {
             max_wait_serial = max_wait_serial.max(serial);
         }
+        memory_trace::record(Kind::PhysicalUnmapping, at, size, wait_serial.unwrap_or(0), 0);
         gdk_gpu::physical_unmapped(at);
         // mac: stage 2's GPU side (`=gpu`); the remnants are mapped again below.
         if gdk_gpu::physical_gpu_mode() {
@@ -1980,6 +2037,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// the allocation before the OS frees or recycles the address range.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    memory_trace::record(Kind::VirtualFreeRequested, address as usize, size, kind.into(), 0);
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
             return 1;
@@ -2027,7 +2085,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         gdk_gpu::metal_memory_unmapping(address as usize, len);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed != 0 {
+        memory_trace::record(Kind::VirtualFreed, address as usize, size, kind.into(), 0);
+    }
+    freed
 }
 
 /// [`title_virtual_free`] for the title's imports of `VirtualFree`.
@@ -2199,6 +2261,28 @@ mod tests {
             section: Arc::clone(&NONE),
             index: 0,
         }
+    }
+
+    #[test]
+    fn write_runs_keep_unfinished_unmaps_visible_until_the_gpu_completes() {
+        let mut table = Physical::default();
+        let page = FIRST_PAGE;
+        let slice = dummy_slice();
+        let key = slice.key(0);
+        table.pages.insert(page, slice);
+        table.unmapped_until.insert(key, 5);
+
+        // An invalid request must leave the token for a later valid request.
+        assert!(table.write_runs(&[page, 0], 0).is_none());
+        assert_eq!(table.write_runs(&[page], 0).unwrap().1, 5);
+        // A mapper or another write arriving during the first wait sees it too.
+        assert_eq!(table.pending_unmap(key, 0), 5);
+        assert_eq!(table.write_runs(&[page], 0).unwrap().1, 5);
+        // A new unmap can publish work while the first caller waits.
+        table.unmapped_until.insert(key, 7);
+        assert_eq!(table.write_runs(&[page], 5).unwrap().1, 7);
+        assert_eq!(table.write_runs(&[page], 7).unwrap().1, 0);
+        assert!(!table.unmapped_until.contains_key(&key));
     }
 
     fn query(address: *const c_void) -> BasicInformation {

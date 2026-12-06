@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use gdk_core::memory_trace::{self, Kind};
+
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
@@ -147,16 +149,17 @@ pub(crate) fn advance_finished_tokens() {
     let Some(m) = super::metal() else { return };
     let done = m.completed();
     let mut advanced = 0u64;
-    {
-        let mut map = COMMITTED_MAP.lock().unwrap_or_else(|e| e.into_inner());
-        while map.front().is_some_and(|&(_, serial)| serial <= done) {
-            if let Some((seq, _)) = map.pop_front() {
-                advanced = advanced.max(seq);
-            }
+    let mut map = COMMITTED_MAP.lock().unwrap_or_else(|e| e.into_inner());
+    while map.front().is_some_and(|&(_, serial)| serial <= done) {
+        if let Some((seq, _)) = map.pop_front() {
+            advanced = advanced.max(seq);
         }
     }
+    // Publish completion before another waiter can observe the token missing
+    // from the map.
     if advanced != 0 {
         FINISHED_SEQ.fetch_max(advanced, Ordering::Release);
+        memory_trace::record(Kind::GpuCompleted, 0, 0, advanced, done);
     }
 }
 

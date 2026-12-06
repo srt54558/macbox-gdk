@@ -24,6 +24,7 @@ use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
+use gdk_core::memory_trace::{self, Kind};
 use gdk_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PENDING};
@@ -1298,6 +1299,13 @@ fn into_destination(
     fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        memory_trace::record(
+            Kind::StorageVirtualWrite,
+            request.destination as usize,
+            len,
+            request.options,
+            request.offset,
+        );
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
         let _writing = gdk_gpu::kernel_will_write(request.destination as usize, len);

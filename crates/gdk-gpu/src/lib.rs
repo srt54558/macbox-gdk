@@ -306,12 +306,15 @@ pub fn metal_memory_unmapping_physical_batch(ranges: &[(usize, usize)]) -> Optio
     }
 }
 
-/// Waits until the Metal GPU has finished `serial` (no-op when Metal is off).
+/// Waits for the Metal submission token. Returns false if the wait ends
+/// without confirming completion, such as after a GPU error.
 #[cfg(windows)]
-pub fn metal_wait_serial(serial: u64) {
-    if metal::on() && serial != 0 {
-        metal::memory::wait_for_serial(serial);
+pub fn metal_wait_serial(token: u64) -> bool {
+    if !metal::on() || token == 0 {
+        return true;
     }
+    metal::memory::wait_for_serial(token);
+    metal::queue::token_finished(token)
 }
 // mac: stage 2's counts.
 #[cfg(windows)]

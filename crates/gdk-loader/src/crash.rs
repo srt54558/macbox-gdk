@@ -14,6 +14,8 @@
 
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use gdk_core::memory_trace;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
@@ -21,12 +23,14 @@ use windows_sys::Win32::Foundation::{
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    RtlVirtualUnwind, SYMOPT_DEFERRED_LOADS, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
+    GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    LoadLibraryExA,
 };
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
@@ -97,6 +101,48 @@ pub fn log_crash(text: &str) {
 fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
     let _ = append_record(file, text);
+}
+
+fn write_memory_trace(snapshot: memory_trace::Snapshot<'_>, context: &CONTEXT) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let Some(log) = LOG.get() else { return Ok(()) };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos());
+    let path = log.with_file_name(format!("memory-trace-{}-{now}.log", std::process::id()));
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let mut out = BufWriter::with_capacity(64 * 1024, file);
+    for (register, value) in [
+        ("rax", context.Rax),
+        ("rbx", context.Rbx),
+        ("rcx", context.Rcx),
+        ("rdx", context.Rdx),
+        ("rsi", context.Rsi),
+        ("rdi", context.Rdi),
+        ("rsp", context.Rsp),
+        ("rbp", context.Rbp),
+        ("r8", context.R8),
+        ("r9", context.R9),
+        ("r10", context.R10),
+        ("r11", context.R11),
+        ("r12", context.R12),
+        ("r13", context.R13),
+        ("r14", context.R14),
+        ("r15", context.R15),
+    ] {
+        if let Some(region) = memory_region(value as usize) {
+            writeln!(out,
+                "register {register} address={value:#x} base={:#x} length={:#x} allocation={:#x} state={:#x} type={:#x}",
+                region.BaseAddress as usize, region.RegionSize, region.AllocationBase as usize,
+                region.State, region.Type,
+            )?;
+        }
+    }
+    snapshot.write_to(&mut out)?;
+    out.flush()?;
+    eprintln!("  memory trace saved to {}", path.display());
+    Ok(())
 }
 
 /// Held while a record is appended. Wine appends at the size `fstat` gives
@@ -338,8 +384,49 @@ unsafe fn step_over(info: *mut EXCEPTION_POINTERS) -> bool {
     true
 }
 
+/// Wine's minidump writer enumerates modules through DbgHelp. Defer debug
+/// symbol parsing past that enumeration so the unwritten dump cannot be
+/// interrupted by Wine's DWARF reader while opening a module's symbols.
+fn defer_wine_debug_symbols() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // SAFETY: the DLL and export names are NUL-terminated. Resolve both
+        // options functions in the system DLL before invoking either one.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null()
+                || GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_none()
+            {
+                return;
+            }
+            let dbghelp = LoadLibraryExA(
+                c"dbghelp.dll".as_ptr().cast(),
+                null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if dbghelp.is_null() {
+                return;
+            }
+            let Some(get_options) = GetProcAddress(dbghelp, c"SymGetOptions".as_ptr().cast())
+            else {
+                return;
+            };
+            let Some(set_options) = GetProcAddress(dbghelp, c"SymSetOptions".as_ptr().cast())
+            else {
+                return;
+            };
+            let get_options: unsafe extern "system" fn() -> u32 = std::mem::transmute(get_options);
+            let set_options: unsafe extern "system" fn(u32) -> u32 =
+                std::mem::transmute(set_options);
+            set_options(get_options() | SYMOPT_DEFERRED_LOADS);
+        }
+    });
+}
+
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    memory_trace::init();
+    defer_wine_debug_symbols();
     STEP_OVER.get_or_init(|| {
         let asked = std::env::var("MACBOX_STEP_OVER").unwrap_or_default();
         if asked
@@ -413,28 +500,37 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
             return true;
         }
         let at = context.Rip as usize;
-        let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => return clzero(context),
-            old @ [0x0f, 0x01, 0xfa] => {
-                rewrite(at, &old, "monitorx", || Some((vec![0x0f, 0x1f, 0x00], Effect::Skip(3))));
+        let mut bytes = [0; 32];
+        let local = (0x1000 - (at & 0xfff)).min(bytes.len());
+        let code = copy_instruction_bytes(at, &mut bytes, local);
+        // Keep rewrites on one page so they preserve each page's protection.
+        match code {
+            [0x0f, 0x01, 0xfc, ..] => return clzero(context),
+            [0x0f, 0x01, 0xfa, ..] => {
+                if local >= 3 {
+                    rewrite(at, &code[..3], "monitorx", || {
+                        Some((vec![0x0f, 0x1f, 0x00], Effect::Skip(3)))
+                    });
+                }
             }
-            old @ [0x0f, 0x01, 0xfb] => {
+            [0x0f, 0x01, 0xfb, ..] => {
                 std::thread::yield_now();
-                rewrite(at, &old, "mwaitx", || Some((vec![0xf3, 0x90, 0x90], Effect::Skip(3))));
+                if local >= 3 {
+                    rewrite(at, &code[..3], "mwaitx", || {
+                        Some((vec![0xf3, 0x90, 0x90], Effect::Skip(3)))
+                    });
+                }
             }
-            old @ [0x0f, 0x01, 0xfd] => {
+            [0x0f, 0x01, 0xfd, ..] => {
                 read_counter(context);
-                rewrite(at, &old, "rdpru", || Some((vec![0x0f, 0x31, 0x90], Effect::Counter)));
+                if local >= 3 {
+                    rewrite(at, &code[..3], "rdpru", || {
+                        Some((vec![0x0f, 0x31, 0x90], Effect::Counter))
+                    });
+                }
             }
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n])
+                if let Some(pass) = clwb_loop(&code[..local])
                     && let Some(end) =
                         clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
                 {
@@ -446,20 +542,22 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if let Some(len) = clwb_len(&bytes[..n]) {
+                if let Some(len) = clwb_len(code) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
-                    rewrite(at, &bytes[..len], "clwb", || {
-                        Some((vec![0xeb, len as u8 - 2], Effect::Skip(len as u8)))
-                    });
+                    if len <= local {
+                        rewrite(at, &code[..len], "clwb", || {
+                            Some((vec![0xeb, len as u8 - 2], Effect::Skip(len as u8)))
+                        });
+                    }
                     return true;
                 }
                 let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
-                if let Some(i) = crate::insertq::decode(&bytes[..n]) {
-                    rewrite(at, &bytes[..i.len], "insertq", || {
+                if let Some(i) = crate::insertq::decode(&code[..local]) {
+                    rewrite(at, &code[..i.len], "insertq", || {
                         let to = crate::insertq::translate(at, i)?;
                         Some((crate::masked::jump(at as u64, 5, to)?, Effect::Jump(to)))
                     });
@@ -470,6 +568,45 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         context.Rip += 3;
     }
     true
+}
+
+/// Copies enough code to decode a trap. Only the page containing RIP is
+/// known readable. A single x86 instruction can extend into the next page.
+///
+/// # Safety
+/// The `local` bytes starting at `at` are in the readable page at RIP.
+unsafe fn copy_instruction_bytes(at: usize, bytes: &mut [u8; 32], local: usize) -> &[u8] {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const MAX_INSTRUCTION: usize = 15;
+    // SAFETY: the source is inside the readable page and the destination is local.
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), local) };
+    let mut total = local;
+    if local < MAX_INSTRUCTION
+        && let Some(next) = at.checked_add(local)
+        && let Some(info) = memory_region(next)
+        && info.State == MEM_COMMIT
+        && info.Protect & PAGE_GUARD == 0
+        && info.Protect & 0xff != PAGE_NOACCESS
+    {
+        let tail = &mut bytes[local..MAX_INSTRUCTION];
+        // SAFETY: Windows checks the source, including if its protection changed
+        // after the query. The tail has room for the requested bytes.
+        if unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                next as *const _,
+                tail.as_mut_ptr().cast(),
+                tail.len(),
+                null_mut(),
+            )
+        } != 0 {
+            total = MAX_INSTRUCTION;
+        }
+    }
+    &bytes[..total]
 }
 
 /// `rdpru` (`0f 01 fd`) on `context`: the time-stamp counter for MPERF
@@ -776,27 +913,27 @@ const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
-    } else {
-        (0, 1)
-    };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let (&prefix, tail) = code.split_first()?;
+    if !matches!(prefix, 0x66 | 0xf2) {
         return None;
     }
-    let modrm = b(at + 2);
+    let (rex, code) = match tail {
+        [rex @ 0x40..=0x4f, rest @ ..] => (*rex, rest),
+        _ => (0, tail),
+    };
+    let &[0x0f, op @ (0x78 | 0x79), modrm] = code.get(..3)? else {
+        return None;
+    };
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = op == 0x78;
+    let len = 4 + usize::from(rex != 0);
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((*code.get(3)?, *code.get(4)?), len + 2)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 {
@@ -804,7 +941,7 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
         } else {
             xmm[src].High as u64
         };
-        ((f as u8, (f >> 8) as u8), at + 3)
+        ((f as u8, (f >> 8) as u8), len)
     };
     let (n, at_bit) = (u32::from(fields.0 & 63), u32::from(fields.1 & 63));
     let bits = if n == 0 { 64 } else { n };
@@ -941,6 +1078,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
+    let memory_trace = if to_file && code == EXCEPTION_ACCESS_VIOLATION {
+        memory_trace::finish()
+    } else {
+        None
+    };
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
@@ -1002,6 +1144,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{end}");
         text.push_str(&end);
         append_to_log(&text);
+    }
+    if let Some(snapshot) = memory_trace
+        && let Err(error) = write_memory_trace(snapshot, context)
+    {
+        eprintln!("  saving the memory trace failed: {error}");
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
@@ -1155,6 +1302,14 @@ fn module_of(address: usize) -> Option<String> {
     Some(format!("{name}+{:#x}", address - module as usize))
 }
 
+fn memory_region(address: usize) -> Option<MEMORY_BASIC_INFORMATION> {
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    (n != 0).then_some(info)
+}
+
 /// What is at `address`, for an access violation there: nothing, memory
 /// reserved but never committed, a guard page, or the protection the access
 /// broke (with the module, for an image's pages). Each points at a different
@@ -1162,19 +1317,15 @@ fn module_of(address: usize) -> Option<String> {
 /// overrun, a write to code or constants.
 fn memory_at(address: usize) -> String {
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+        MEM_FREE, MEM_IMAGE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY,
     };
-    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: reads the address space's bookkeeping, not `address` itself.
-    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 {
+    let Some(info) = memory_region(address) else {
         // Above the process's address space: Windows reports a
         // non-canonical address as all ones.
         return "outside the address space".into();
-    }
+    };
     let protect = match info.State {
         MEM_FREE => return "nothing mapped there".into(),
         MEM_RESERVE => return "reserved, never committed".into(),
@@ -1745,11 +1896,17 @@ mod tests {
     fn emulate_as(exception: i32, code: &[u8], rax: u64, xmm: &mut [M128A; 16]) -> Option<u64> {
         // `int3` after the instruction, so that a decoder that reads too
         // far sees no valid bytes.
-        let mut bytes = [0xcc_u8; 16];
+        let mut bytes = [0xcc_u8; 32];
         bytes[..code.len()].copy_from_slice(code);
-        let start = bytes.as_ptr() as u64;
+        // SAFETY: the decoder can read the initialized test bytes.
+        unsafe { emulate_at(exception, bytes.as_ptr(), rax, xmm) }
+    }
+
+    /// The caller provides the readable page containing `code`.
+    unsafe fn emulate_at(exception: i32, code: *const u8, rax: u64, xmm: &mut [M128A; 16]) -> Option<u64> {
+        let start = code as u64;
         // SAFETY: a zeroed record and context are valid; the emulation
-        // reads only `bytes` and writes only `context` (and memory at
+        // reads from `code` and writes only `context` (and memory at
         // `rax` for clzero, which the caller owns).
         unsafe {
             let mut record: EXCEPTION_RECORD = std::mem::zeroed();
@@ -2101,6 +2258,42 @@ mod tests {
             emulate_as(EXCEPTION_ACCESS_VIOLATION, &clzero, 0, &mut xmm),
             None
         );
+    }
+
+    #[test]
+    fn emulation_handles_an_instruction_at_a_page_boundary() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        let mut xmm = [reg(0, 0); 16];
+        // SAFETY: fresh pages of ours, with instructions placed next to the boundary.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            let next = page.add(0x1000);
+            let boundary = next.sub(2);
+            let mut old = 0;
+            boundary.copy_from_nonoverlapping([0x0f, 0x0b].as_ptr(), 2); // ud2
+            assert_ne!(VirtualProtect(next.cast(), 0x1000, PAGE_NOACCESS, &mut old), 0);
+            assert_eq!(emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, boundary, 0, &mut xmm), None);
+
+            let incomplete = next.sub(3);
+            incomplete.copy_from_nonoverlapping([0xf2, 0x0f, 0x78].as_ptr(), 3);
+            assert_eq!(emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, incomplete, 0, &mut xmm), None);
+
+            assert_ne!(VirtualProtect(next.cast(), 0x1000, PAGE_READWRITE, &mut old), 0);
+            boundary.copy_from_nonoverlapping([0x0f, 0x01, 0xfd].as_ptr(), 3); // rdpru across two pages
+            assert_eq!(emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, boundary, 0, &mut xmm), Some(3));
+
+            // The SSE4a decoder needs the operand and immediates on the next page.
+            let insertq = [0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x10];
+            incomplete.copy_from_nonoverlapping(insertq.as_ptr(), insertq.len());
+            xmm[1].Low = 0xabcd;
+            assert_eq!(emulate_at(EXCEPTION_ILLEGAL_INSTRUCTION, incomplete, 0, &mut xmm), Some(6));
+            assert_eq!(xmm[0].Low, 0xabcd_0000);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[test]

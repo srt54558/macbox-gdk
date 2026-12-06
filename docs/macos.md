@@ -80,6 +80,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
+| `MACBOX_MEMORY_TRACE=1` | Retain separate histories for virtual allocations and frees, physical mappings, and DirectStorage writes and Metal completions. An unhandled access violation writes them next to `crashes.log` in the title's external data directory. Event numbers give a common order across histories. |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
 ## Controllers & Keyboard/Mouse
