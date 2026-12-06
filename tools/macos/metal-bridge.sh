@@ -142,7 +142,7 @@ static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
-static const int ARCHIVE_MAX_SHARDS = 31;
+static const int ARCHIVE_MAX_SHARDS = 63;
 
 static NSString *archive_shard_path(int kind, int idx)
 {
@@ -2669,12 +2669,11 @@ static uint64_t ir_compat_flags(void)
     int fast = fast_ir_mode();
     // Bounds check 1, positions inf to NaN 2, minimum LOD clamp 4, LOD bias 8
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
-    // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 8 only), and 0x600.
-    // Bit 0x100 is omitted on Apple 8/9 GPUs where it causes flat-colour panels
+    // Apple 10), D3DMetal's 0x80, and 0x600.
+    // Bit 0x100 is omitted on Apple 7/8/9 GPUs where it causes flat-colour panels
     // and zeroed deferred lighting/sky HDR outputs.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (family < 1010) flags |= 8 | 32;
-    if (family < 1008) flags |= 0x100;
     if (fast == 3) {
         // Safe fast IR (`nan`/`safe`, default): drop loop yield for speed while
         // keeping hardware bounds checks (bit 1) and sample-NaN-to-zero (bit 32)
@@ -2683,7 +2682,7 @@ static uint64_t ir_compat_flags(void)
     } else if (fast >= 1) {
         flags &= ~(uint64_t)(1 | 32);
     }
-    if (fast == 2) flags &= ~(uint64_t)(2 | 16 | 0x100);
+    if (fast == 2) flags &= ~(uint64_t)(2 | 16);
     return flags;
 }
 
@@ -3245,9 +3244,12 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithDescriptor:d error:e];
                     });
-                    // Depth-only render pipelines (fragment == nil) trigger Apple gpuarchiver
-                    // serialization failures ("expecting 'fragment' stage") and compile fast.
-                    if (pipeline && fragment) {
+                    // Depth-only / zero-color render pipelines (fragment == nil or no color
+                    // targets) trigger Apple gpuarchiver serialization failures ("expecting
+                    // 'fragment' stage") and poison the shard; they compile fast on demand.
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
@@ -3281,7 +3283,9 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    if (pipeline && fragment) {
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "mesh pipeline registration", wp, e.localizedDescription.UTF8String);
@@ -3316,7 +3320,9 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("geom", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
-                    if (pipeline && fragment) {
+                    int has_color = 0;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
                             if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "geom pipeline registration", wp, e.localizedDescription.UTF8String);
