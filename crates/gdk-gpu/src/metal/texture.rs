@@ -320,6 +320,9 @@ pub(crate) fn evict_unused(frame: u64) {
                     tb += t.est_bytes;
                     continue;
                 }
+                if t.pinned() {
+                    continue;
+                }
                 if t.live_slots.load(Ordering::Acquire) > 0 {
                     lb += t.est_bytes;
                 } else {
@@ -365,7 +368,7 @@ pub(crate) fn evict_unused(frame: u64) {
                     if want_target {
                         target_all.push((lu, k, t.memory, t.est_bytes, ls));
                     }
-                } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
+                } else if !t.pinned() && want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
@@ -463,7 +466,7 @@ pub(crate) fn evict_unused(frame: u64) {
             if let Some(m) = map.as_mut() {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
-                        !t.target
+                        !t.pinned()
                             && t.live_slots.load(Ordering::Acquire) == 0
                             && frame.saturating_sub(t.last_used.load(Ordering::Relaxed)) >= min_age
                     });
@@ -1780,6 +1783,14 @@ impl MetalTexture {
         if self.last_used.load(Ordering::Relaxed) != frame {
             self.last_used.store(frame, Ordering::Relaxed);
         }
+    }
+}
+
+impl MetalTexture {
+    /// Never LRU-evicted: GPU-produced contents exist only in the Metal texture,
+    /// so a remake would re-upload stale title memory (black frames).
+    fn pinned(&self) -> bool {
+        self.target || self.gpu_written.load(Ordering::Relaxed)
     }
 }
 
