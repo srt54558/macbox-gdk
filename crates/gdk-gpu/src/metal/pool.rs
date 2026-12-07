@@ -16,7 +16,7 @@
 //! command list that will read it is submitted; submissions commit the
 //! residency set before their command buffer.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use super::Handle;
@@ -84,20 +84,44 @@ pub(crate) fn remove(handle: Handle) {
     }
 }
 
-/// GPU work can reach GPU addresses `[gpu, gpu + len)`: every cold chunk
-/// they touch is resident from the next submission on.
-pub(crate) fn touch(gpu: u64, len: u64) {
-    touch_with(gpu, len, |handle| super::metal().is_some_and(|m| m.make_resident(handle)));
+/// What handed GPU work an address in a chunk.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum By {
+    /// A wrap of it was handed out (`super::memory`).
+    Wraps = 0,
+    /// A page table names a page of it (`super::pages`).
+    Pages = 1,
 }
 
-fn touch_with(gpu: u64, len: u64, mut make: impl FnMut(Handle) -> bool) {
+/// Chunk bytes made resident, by what reached them first ([`By`]).
+static MADE_BY: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// GPU work can reach GPU addresses `[gpu, gpu + len)`: every cold chunk
+/// they touch is resident from the next submission on.
+pub(crate) fn touch(gpu: u64, len: u64, by: By) {
+    let made = touch_with(gpu, len, |handle| super::metal().is_some_and(|m| m.make_resident(handle)));
+    if made > 0 {
+        MADE_BY[by as usize].fetch_add(made, Ordering::Relaxed);
+    }
+}
+
+/// For the memory breakdown: chunk MiB made resident through wraps, then
+/// through page tables.
+pub(crate) fn made_by_mib() -> (u64, u64) {
+    (MADE_BY[0].load(Ordering::Relaxed) >> 20, MADE_BY[1].load(Ordering::Relaxed) >> 20)
+}
+
+/// Makes the cold chunks `[gpu, gpu + len)` reaches resident with `make`;
+/// returns their bytes.
+fn touch_with(gpu: u64, len: u64, mut make: impl FnMut(Handle) -> bool) -> u64 {
     if COLD.load(Ordering::Acquire) == 0 {
-        return;
+        return 0;
     }
     let end = gpu.saturating_add(len.max(1));
     if cold_in(gpu, end).is_empty() {
-        return;
+        return 0;
     }
+    let mut made = 0;
     let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     // Again under `MAKING`: another thread may have made some resident.
     for handle in cold_in(gpu, end) {
@@ -110,8 +134,10 @@ fn touch_with(gpu: u64, len: u64, mut make: impl FnMut(Handle) -> bool) {
             && !c.resident.swap(true, Ordering::AcqRel)
         {
             COLD.fetch_sub(1, Ordering::AcqRel);
+            made += c.len;
         }
     }
+    made
 }
 
 /// The cold chunks holding any of `[gpu, end)`.

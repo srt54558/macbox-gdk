@@ -182,13 +182,27 @@ struct Named {
 }
 
 impl Named {
-    /// Shaders may read it from now on: a lazy pool chunk under it is made
-    /// resident first ([`super::pool`]).
+    /// Shaders may read all of it from now on (a pair for a span bound
+    /// whole): the lazy pool chunks under it are made resident first
+    /// ([`super::pool`]).
     fn expose(&mut self) {
         if !self.exposed {
-            super::pool::touch(self.gpu, self.len);
+            super::pool::touch(self.gpu, self.len, super::pool::By::Pages);
             self.exposed = true;
         }
+    }
+
+    /// Shaders may read title page `page` through it from now on: only that
+    /// page's part of the wrap. A table entry names one page, and shaders
+    /// reach no byte of the wrap past the pages named, so a view of a big
+    /// physical section keeps its other chunks out of the residency set.
+    fn expose_page(&mut self, page: u64) {
+        let start = (page << PAGE_SHIFT).max(self.va);
+        let end = ((page + 1) << PAGE_SHIFT).min(self.va.saturating_add(self.len));
+        if start < end {
+            super::pool::touch(self.gpu + (start - self.va), end - start, super::pool::By::Pages);
+        }
+        self.exposed = true;
     }
 }
 
@@ -327,14 +341,14 @@ impl Owners {
         self.ids[id as usize].map(|n| (id, n.va))
     }
 
-    fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
+    fn own(&mut self, page: u64, entry: usize, owner: Option<(u32, u32)>) {
         let word = owner.map_or(0, |(id, bytes)| u64::from(id + 1) | u64::from(bytes) << 32);
         self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = word;
         let named = self.named(entry);
         if let Some((id, _)) = named
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
-            n.expose();
+            n.expose_page(page);
         }
         for t in self.live() {
             t.name(entry, named);
@@ -363,7 +377,7 @@ impl Owners {
                 if let Some((id, _)) = named
                     && let Some(Some(n)) = self.ids.get_mut(id as usize)
                 {
-                    n.expose();
+                    n.expose_page(page);
                 }
                 for t in self.live() {
                     t.name(entry, named);
@@ -432,7 +446,7 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
     for (page, bytes) in pages(va, len) {
         let Some(entry) = o.entry(page, true) else { continue };
         if o.owner(entry) >> 32 < u64::from(bytes) {
-            o.own(entry, Some((id, bytes)));
+            o.own(page, entry, Some((id, bytes)));
         }
     }
     Some(id)
@@ -455,7 +469,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
             let start = page << PAGE_SHIFT;
             let next = best(start, start + (1 << PAGE_SHIFT)).filter(|(other, _)| o.ids.get(*other as usize).is_some_and(Option::is_some));
-            o.own(entry, next);
+            o.own(page, entry, next);
         }
     }
     o.ids[id as usize] = None;
@@ -532,8 +546,9 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
         for page in 0..BLOCK {
             let entry = (b + 1) * BLOCK + page;
             if let Some(named) = o.named(entry) {
+                let region = u64::from(BLOCK_REGION[b + 1].load(Ordering::Acquire));
                 if let Some(Some(n)) = o.ids.get_mut(named.0 as usize) {
-                    n.expose();
+                    n.expose_page(region * BLOCK as u64 + page as u64);
                 }
                 t.name(entry, Some(named));
             }

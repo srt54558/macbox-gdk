@@ -265,7 +265,7 @@ fn touch_used(w: &Wrap) {
 fn mark_touched(w: &Wrap) {
     if !w.touched.load(Ordering::Acquire) {
         if !w.owned {
-            super::pool::touch(w.gpu, w.len as u64);
+            super::pool::touch(w.gpu, w.len as u64, super::pool::By::Wraps);
         }
         w.touched.store(true, Ordering::Release);
     }
@@ -2259,9 +2259,10 @@ pub(crate) fn debug_stats() -> String {
         state.as_ref().map_or((0, 0), |s| (s.counts.len(), s.buried.len()))
     };
     let grave_cnt = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let (made_wraps, made_pages) = super::pool::made_by_mib();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt} pool_made_by(wraps={}M pages={}M)",
+        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20, made_wraps, made_pages
     )
 }
 
