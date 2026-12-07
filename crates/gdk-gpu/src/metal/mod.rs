@@ -12,6 +12,7 @@ pub mod bvh_builder;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
+pub(crate) mod pool;
 pub(crate) mod queue;
 pub(crate) mod rt;
 pub(crate) mod stream;
@@ -255,6 +256,15 @@ impl Metal {
         (a.ok != 0).then_some(Wrapped { handle: a.handle, gpu: a.gpu })
     }
 
+    /// Makes a buffer from [`Metal::new_buffer_cold`] resident from the next
+    /// submission on.
+    pub(crate) fn make_resident(&self, handle: Handle) -> bool {
+        let mut a = bridge::ResidentArgs { handle, ok: 0 };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::Resident, &mut a) };
+        a.ok != 0
+    }
+
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
@@ -265,6 +275,13 @@ impl Metal {
     /// zero-filling reused heap memory (for callers that overwrite all bytes).
     pub(crate) fn new_buffer_unzeroed(&self, len: usize) -> Option<SharedBuffer> {
         self.new_buffer_with_flags(len, 1)
+    }
+
+    /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes of
+    /// its own, not resident: GPU work must not touch it before
+    /// [`Metal::make_resident`].
+    pub(crate) fn new_buffer_cold(&self, len: usize) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 2)
     }
 
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {

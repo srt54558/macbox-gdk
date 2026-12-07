@@ -61,6 +61,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
+| `MACBOX_METAL_LAZY_POOL=<MiB>` | The title's physical sections past 32 MiB (`XMemAllocatePhysicalPages`) are chunks of that many MiB (a power of two from 1 to 256), each a Metal buffer of its own that joins the residency set only once GPU work is handed an address in it, as a buffer or through the page table; until then it takes no GPU working set. Most of the sections hold texture data the GPU reads from its own copies. A range across two chunks is a span of its own. The stats line counts the chunks (`pool(n=... res=...)`). `tools/macos/run.sh` sets `4` on Macs with 16 GiB or less; unset or `0` keeps each section one resident buffer |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |

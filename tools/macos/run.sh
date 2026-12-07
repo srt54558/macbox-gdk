@@ -76,6 +76,9 @@ if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; th
         d MACBOX_METAL_MAX_TEX_DIM 128
         d MACBOX_WINDOW_MAX 1280x720
         d MACBOX_METALFX_FG 0
+        # The title's physical sections take GPU memory only as GPU work
+        # reaches them, in 4 MiB chunks (`MACBOX_METAL_LAZY_POOL=0`: whole).
+        d MACBOX_METAL_LAZY_POOL 4
     elif [ "$HOST_RAM_BYTES" -le 25769803776 ]; then
         d MACBOX_METAL_RT_COMPRESS 1
     fi

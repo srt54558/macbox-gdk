@@ -181,6 +181,17 @@ struct Named {
     exposed: bool,
 }
 
+impl Named {
+    /// Shaders may read it from now on: a lazy pool chunk under it is made
+    /// resident first ([`super::pool`]).
+    fn expose(&mut self) {
+        if !self.exposed {
+            super::pool::touch(self.gpu, self.len);
+            self.exposed = true;
+        }
+    }
+}
+
 /// One block's pages past the null block: who holds each, and how many
 /// buffers and windows cover it.
 struct Block {
@@ -323,7 +334,7 @@ impl Owners {
         if let Some((id, _)) = named
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
-            n.exposed = true;
+            n.expose();
         }
         for t in self.live() {
             t.name(entry, named);
@@ -352,7 +363,7 @@ impl Owners {
                 if let Some((id, _)) = named
                     && let Some(Some(n)) = self.ids.get_mut(id as usize)
                 {
-                    n.exposed = true;
+                    n.expose();
                 }
                 for t in self.live() {
                     t.name(entry, named);
@@ -467,7 +478,9 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
         }
         None => return None,
     };
-    o.ids[id as usize] = Some(Named { va: 0, gpu, len, exposed: true });
+    let mut pair = Named { va: 0, gpu, len, exposed: false };
+    pair.expose();
+    o.ids[id as usize] = Some(pair);
     for t in o.live() {
         t.pair(id, gpu, len);
     }
@@ -520,7 +533,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
             let entry = (b + 1) * BLOCK + page;
             if let Some(named) = o.named(entry) {
                 if let Some(Some(n)) = o.ids.get_mut(named.0 as usize) {
-                    n.exposed = true;
+                    n.expose();
                 }
                 t.name(entry, Some(named));
             }
