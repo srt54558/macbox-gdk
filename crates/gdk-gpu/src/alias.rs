@@ -847,27 +847,90 @@ pub(crate) fn physical_on() -> bool {
 /// one shared `MTLBuffer` per physical section, with mapped title views
 /// remapped directly onto it via `mach_vm_remap` instead of wrapping each
 /// 64 KiB view separately.
+///
+/// With `MACBOX_METAL_LAZY_POOL` a section past
+/// [`crate::metal::pool::LAZY_MIN`] is chunks instead: buffers of their own,
+/// resident only once GPU work reaches them (`crate::metal::pool`), their
+/// pages side by side in a reservation of ours, the section's CPU view.
 pub struct MetalPhysicalHeap {
-    handle: crate::metal::Handle,
-    gpu: u64,
+    /// The section's buffers in order, `(handle, GPU address)`: one, or its
+    /// chunks.
+    parts: Vec<(crate::metal::Handle, u64)>,
+    /// Bytes per part; the last may hold fewer.
+    chunk: usize,
     address: usize,
     len: usize,
+    /// `address` is our reservation holding the chunks' pages.
+    chunked: bool,
 }
 
 impl MetalPhysicalHeap {
-    /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
-    /// (64 KiB aligned).
+    /// Allocates `len` zeroed bytes (64 KiB aligned) of shared Metal
+    /// memory: one resident buffer, or lazy chunks (`MACBOX_METAL_LAZY_POOL`).
     pub fn new(len: usize) -> Option<Self> {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
-        Some(Self {
-            handle: buf.handle,
-            gpu: buf.gpu,
-            address: buf.cpu,
-            len,
-        })
+        let m = crate::metal::metal()?;
+        if let Some(chunk) = crate::metal::pool::chunk_bytes()
+            && len > crate::metal::pool::LAZY_MIN
+        {
+            if let Some(heap) = Self::chunked(m, len, chunk) {
+                return Some(heap);
+            }
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(len, "MACBOX_METAL_LAZY_POOL: a section could not be made of chunks; it is one resident buffer");
+            });
+        }
+        let buf = m.new_buffer(len)?;
+        Some(Self { parts: vec![(buf.handle, buf.gpu)], chunk: len, address: buf.cpu, len, chunked: false })
+    }
+
+    /// `len` bytes as chunks of `chunk` bytes (a multiple of 64 KiB), each a
+    /// cold buffer whose pages are remapped into one reservation of ours.
+    pub(crate) fn chunked(m: &crate::metal::Metal, len: usize, chunk: usize) -> Option<Self> {
+        if chunk == 0 || !chunk.is_multiple_of(PAGE) {
+            return None;
+        }
+        // SAFETY: a fresh reservation of ours for the chunks' pages.
+        let region = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        if region == 0 {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(len.div_ceil(chunk));
+        let mut at = 0;
+        while at < len {
+            let n = chunk.min(len - at);
+            let Some(buf) = m.new_buffer_cold(n) else { break };
+            parts.push((buf.handle, buf.gpu));
+            // SAFETY: `[region + at, region + at + n)` is in our reservation;
+            // the source is the new buffer's `n` bytes.
+            let remap = unsafe {
+                mach::remap_shared(
+                    (region + at) as u64,
+                    buf.cpu as u64,
+                    n as u64,
+                    mach::VM_FLAGS_FIXED | mach::VM_FLAGS_OVERWRITE,
+                )
+            };
+            if remap.msg != 0 || remap.kr != 0 || remap.address != (region + at) as u64 {
+                break;
+            }
+            at += n;
+        }
+        if at < len {
+            for &(handle, _) in &parts {
+                m.release(handle);
+            }
+            // SAFETY: ours; nothing views it.
+            unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+            return None;
+        }
+        for (i, &(handle, gpu)) in parts.iter().enumerate() {
+            crate::metal::pool::add(handle, gpu, chunk.min(len - i * chunk) as u64);
+        }
+        Some(Self { parts, chunk, address: region, len, chunked: true })
     }
 
     /// The CPU view, valid for the lifetime of this heap.
@@ -876,9 +939,32 @@ impl MetalPhysicalHeap {
     }
 
     /// The backing `(handle, byte_offset, gpu_address)` for a mapped slice at
-    /// `offset` bytes into this section.
+    /// `offset` bytes into this section: in the buffer or chunk holding it.
     pub fn slice(&self, offset: usize) -> (crate::metal::Handle, usize, u64) {
-        (self.handle, offset, self.gpu + offset as u64)
+        let i = (offset / self.chunk).min(self.parts.len() - 1);
+        let within = offset - i * self.chunk;
+        let (handle, gpu) = self.parts[i];
+        (handle, within, gpu + within as u64)
+    }
+
+    /// `[offset, offset + len)` of this section in pieces each in one buffer:
+    /// `(bytes into the range, length, handle, byte offset, GPU address)`.
+    pub fn pieces(&self, offset: usize, len: usize) -> impl Iterator<Item = (usize, usize, crate::metal::Handle, usize, u64)> + '_ {
+        let end = offset.saturating_add(len).min(self.len);
+        let mut at = offset;
+        std::iter::from_fn(move || {
+            if at >= end {
+                return None;
+            }
+            let (handle, within, gpu) = self.slice(at);
+            let n = self.chunk.saturating_sub(within).min(end - at);
+            if n == 0 {
+                return None;
+            }
+            let piece = (at - offset, n, handle, within, gpu);
+            at += n;
+            Some(piece)
+        })
     }
 
     /// Replaces a Windows file view with the corresponding Metal buffer pages.
@@ -923,7 +1009,15 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
-        crate::metal::memory::bury(self.handle);
+        for &(handle, _) in &self.parts {
+            if self.chunked {
+                crate::metal::pool::remove(handle);
+            }
+            crate::metal::memory::bury(handle);
+        }
+        if self.chunked {
+            crate::metal::memory::bury_memory(self.address as *mut u8);
+        }
     }
 }
 

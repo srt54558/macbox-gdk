@@ -1523,16 +1523,7 @@ fn map_with_batch(
     // trackers, so concurrent texture refreshes never treat newly mapped pages
     // as detached/unwrapped zeros.
     if let Some(metal) = &slice.section.metal {
-        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-        gdk_gpu::physical_mapped_metal(
-            base,
-            len,
-            handle,
-            offset,
-            gpu,
-            Arc::as_ptr(&slice.section) as usize,
-            slice.index,
-        );
+        gdk_gpu::physical_mapped_metal(base, len, metal, Arc::as_ptr(&slice.section) as usize, slice.index);
     } else {
         gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
     }
@@ -1802,31 +1793,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             // Untouched remnants stay mapped in hardware; restore their metadata only.
             if at < lo {
                 let left_len = lo - at;
-                let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-                gdk_gpu::physical_mapped_metal(
-                    at,
-                    left_len,
-                    handle,
-                    offset,
-                    gpu,
-                    Arc::as_ptr(&slice.section) as usize,
-                    slice.index,
-                );
+                gdk_gpu::physical_mapped_metal(at, left_len, metal, Arc::as_ptr(&slice.section) as usize, slice.index);
                 physical.views.insert(at, (left_len, slice.clone()));
             }
             if hi < at + size {
                 let right_len = at + size - hi;
                 let right_index = slice.index + (hi - at) / PAGE;
-                let (handle, offset, gpu) = metal.slice(right_index * PAGE);
-                gdk_gpu::physical_mapped_metal(
-                    hi,
-                    right_len,
-                    handle,
-                    offset,
-                    gpu,
-                    Arc::as_ptr(&slice.section) as usize,
-                    right_index,
-                );
+                gdk_gpu::physical_mapped_metal(hi, right_len, metal, Arc::as_ptr(&slice.section) as usize, right_index);
                 physical.views.insert(
                     hi,
                     (

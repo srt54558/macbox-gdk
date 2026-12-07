@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 22;
+pub(crate) const ABI: u64 = 23;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +52,16 @@ pub(crate) enum Call {
     #[allow(dead_code)]
     RtBuild = 21,
     WatchOp = 22,
+    Resident = 23,
+}
+
+/// Makes a buffer left out of the residency set resident
+/// (`make_resident_handle`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ResidentArgs {
+    pub(crate) handle: u64,
+    pub(crate) ok: u64,
 }
 
 /// Fast Unix-side SIGSEGV/SIGBUS + direct `mprotect` write-watch arguments (`watch_op`).
@@ -160,6 +170,8 @@ pub(crate) struct PollMouseArgs {
 pub(crate) struct NewBufferArgs {
     pub(crate) len: u64,
     /// Bit 0 (`1`): skip zero-filling reused heap memory (caller overwrites).
+    /// Bit 1 (`2`): a standalone buffer left out of the residency set until
+    /// [`Call::Resident`].
     pub(crate) flags: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,

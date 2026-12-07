@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 22
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -100,6 +100,10 @@ static u64 residency_rt_removed;
 static int residency_recent_added;
 static u64 residency_recent_removed;
 static NSString *const WRAP_LABEL = @"wrap";
+// Physical-pool chunks (`make_buffer` with `flags & 2`): out of the residency
+// set until `make_resident_handle`. Counted apart: all, and the resident ones.
+static NSString *const POOL_LABEL = @"pool";
+static _Atomic u64 pool_cnt, pool_bytes, pool_res_cnt, pool_res_bytes;
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
 static _Atomic u64 res_rh_cnt, res_rh_bytes;
@@ -133,6 +137,18 @@ static _Atomic u64 hud_last_compile_ns;
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
 static _Atomic u64 archive_shards_loaded, archive_shards_written;
 static _Atomic u64 archive_add_failures, archive_save_failures, archive_rename_failures;
+// Pipelines dropped from a shard because the shard would not serialize with
+// them (`archive_rescue_on_queue`).
+static _Atomic u64 archive_dropped;
+// The add blocks of the pipelines registered in each kind's write archive
+// since it was last written, in order, to rebuild it without the ones it
+// cannot serialize. Touched only on `archive_save_queue`.
+typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
+static NSMutableArray<archive_add_block> *archive_unsaved[ARCHIVE_KINDS];
+// A kind no longer saved this session: a rescue found none of at least
+// `ARCHIVE_GIVE_UP_AT` new pipelines of it serializes.
+static _Atomic int archive_kind_off[ARCHIVE_KINDS];
+static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
@@ -283,6 +299,122 @@ static void ensure_write_archive_on_queue(int kind)
     }
 }
 
+// A new write archive for `kind`: the shard on disk (it serialized), then
+// the pipelines of `adds`.
+static id<MTLBinaryArchive> archive_rebuilt(int kind, NSArray<archive_add_block> *adds)
+{
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    NSError *err = nil;
+    id<MTLBinaryArchive> a = nil;
+    if (file_size_bytes(write_archive_path[kind]) > 0) {
+        bd.url = [NSURL fileURLWithPath:write_archive_path[kind]];
+        a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!a) {
+        bd.url = nil;
+        a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!a) return nil;
+    for (archive_add_block add in adds) add(a, write_archive_path[kind]);
+    return a;
+}
+
+// Most unsaved pipelines one rescue tests alone; past them, the rest are
+// dropped.
+static const NSUInteger ARCHIVE_RESCUE_MAX = 256;
+
+// Sorts `adds` by whether each pipeline serializes alone in an empty
+// archive: one small serialization each, whatever share of them is bad.
+// Sets `*transient` and stops on a compiler-service error, which says
+// nothing of the pipelines.
+static void archive_sort(int kind, NSArray<archive_add_block> *adds, NSMutableArray<archive_add_block> *good,
+                         NSMutableArray<archive_add_block> *dropped, NSURL *tmp, int *transient)
+{
+    for (archive_add_block add in adds) {
+        if (*transient) return;
+        if (good.count + dropped.count >= ARCHIVE_RESCUE_MAX) {
+            [dropped addObject:add];
+            continue;
+        }
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLBinaryArchive> alone = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+            if (!alone) {
+                [dropped addObject:add];
+                continue;
+            }
+            add(alone, write_archive_path[kind]);
+            err = nil;
+            if ([alone serializeToURL:tmp error:&err]) {
+                [good addObject:add];
+            } else if (is_transient_compiler_error(err)) {
+                *transient = 1;
+            } else {
+                [dropped addObject:add];
+            }
+        }
+    }
+}
+
+// `kind`'s write archive would not serialize: one pipeline in it can poison
+// the whole shard (Apple's gpuarchiver, e.g. "expecting 'mesh' stage in
+// pipeline no. N"). Rebuilds it from the shard on disk with every unsaved
+// pipeline that serializes, drops the others, and writes it. Returns 1 if
+// the shard was written, 0 to retry later (`*transient`) or give up.
+static int archive_rescue_on_queue(int kind, NSString *tmp, int *transient)
+{
+    NSArray<archive_add_block> *adds = [archive_unsaved[kind] copy];
+    if (adds.count == 0) return 0;
+    NSMutableArray<archive_add_block> *good = [NSMutableArray new];
+    NSMutableArray<archive_add_block> *dropped = [NSMutableArray new];
+    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
+    archive_sort(kind, adds, good, dropped, tmp_url, transient);
+    unlink(tmp.UTF8String);
+    if (*transient) return 0;
+    if (good.count == 0 && adds.count >= ARCHIVE_GIVE_UP_AT) {
+        // Not one of them serializes: this session's pipelines of this kind
+        // are not worth the archiver's time. Its shards on disk still load.
+        atomic_store(&archive_kind_off[kind], 1);
+        atomic_fetch_add(&archive_dropped, dropped.count);
+        [archive_unsaved[kind] removeAllObjects];
+        fprintf(stderr, "macbox_metal: binary archive %s: none of %lu new pipelines serializes; no more of this kind are saved this session\n",
+                write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)adds.count);
+        return 0;
+    }
+    id<MTLBinaryArchive> rebuilt = archive_rebuilt(kind, good);
+    NSError *err = nil;
+    if (!rebuilt || ![rebuilt serializeToURL:tmp_url error:&err]) {
+        unlink(tmp.UTF8String);
+        return 0;
+    }
+    if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
+        archive_warn(&archive_rename_failures, "rename", write_archive_path[kind], strerror(errno));
+        unlink(tmp.UTF8String);
+        return 0;
+    }
+    write_archive[kind] = rebuilt;
+    [archive_unsaved[kind] removeAllObjects];
+    atomic_fetch_add(&archive_dropped, dropped.count);
+    fprintf(stderr, "macbox_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
+            write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)good.count,
+            (unsigned long)adds.count, (unsigned long)dropped.count);
+    return 1;
+}
+
+// After `kind`'s shard was written: past its size, the next pipelines go
+// to a new shard.
+static void archive_roll_on_queue(int kind)
+{
+    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
+        write_shard_idx[kind]++;
+        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        NSError *err = nil;
+        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
+    }
+}
+
 static void save_archive_kind_on_queue(int kind)
 {
     if (!write_archive[kind] || !write_archive_path[kind]) return;
@@ -298,12 +430,20 @@ static void save_archive_kind_on_queue(int kind)
     if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
-        if (is_transient_compiler_error(err)) {
+        int transient = is_transient_compiler_error(err);
+        if (!transient && archive_rescue_on_queue(kind, tmp, &transient)) {
+            atomic_fetch_add(&archive_shards_written, 1);
+            archive_roll_on_queue(kind);
+            return;
+        }
+        if (transient) {
             atomic_fetch_add(&archive_dirty_count[kind], dirty);
         } else {
-            // Reset a poisoned write archive so future pipelines still serialize cleanly.
+            // No rescue: reset the poisoned write archive so future
+            // pipelines still serialize cleanly.
             write_archive[kind] = nil;
             write_archive_loaded[kind] = 0;
+            [archive_unsaved[kind] removeAllObjects];
             if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
                 write_shard_idx[kind]++;
                 write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
@@ -317,13 +457,8 @@ static void save_archive_kind_on_queue(int kind)
         return;
     }
     atomic_fetch_add(&archive_shards_written, 1);
-    if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx[kind]++;
-        write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!write_archive[kind]) archive_warn(&archive_save_failures, "creation", write_archive_path[kind], err.localizedDescription.UTF8String);
-    }
+    [archive_unsaved[kind] removeAllObjects];
+    archive_roll_on_queue(kind);
 }
 
 static void save_archive_on_queue(void)
@@ -360,7 +495,7 @@ static int archive_write_enabled(void)
 
 static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
 {
-    if (!archive_write_enabled()) return;
+    if (!archive_write_enabled() || atomic_load(&archive_kind_off[kind])) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 4096) {
         atomic_fetch_sub(&archive_pending, 1);
         return;
@@ -370,6 +505,8 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
             ensure_write_archive_on_queue(kind);
             if (write_archive[kind]) {
                 add_fn(write_archive[kind], write_archive_path[kind]);
+                if (!archive_unsaved[kind]) archive_unsaved[kind] = [NSMutableArray new];
+                [archive_unsaved[kind] addObject:[add_fn copy]];
                 mark_archive_dirty_on_queue(kind);
             }
         }
@@ -608,7 +745,8 @@ static void stats_maybe_report_locked(void)
             "enc_cpu=%.2fms gpu_gap=%.2fms(>.2:%.1f >2:%.1f max:%.2fms) "
             "hud(min=%.1f avg=%.1f <10=%llu <5=%llu) "
             "tlab=%.0fKiB res=%llu(%.2fGiB w=%llu/%.2fG th=%llu/%.2fG(u=%.2fG) rh=%llu/%.2fG(u=%.2fG) bh=%llu/%.2fG st=%llu/%.2fG sb=%llu/%.2fG) "
-            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu)\n",
+            "dev=%.2fGiB arch=%llu/%llu shards(l=%llu w=%llu) arch_fail(add=%llu save=%llu mv=%llu drop=%llu) "
+            "pool(n=%llu/%.2fG res=%llu/%.2fG)\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -631,7 +769,10 @@ static void stats_maybe_report_locked(void)
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses),
             atomic_load(&archive_shards_loaded), atomic_load(&archive_shards_written),
-            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures));
+            atomic_load(&archive_add_failures), atomic_load(&archive_save_failures), atomic_load(&archive_rename_failures),
+            atomic_load(&archive_dropped),
+            atomic_load(&pool_cnt), atomic_load(&pool_bytes) / 1073741824.0,
+            atomic_load(&pool_res_cnt), atomic_load(&pool_res_bytes) / 1073741824.0);
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;
         [device sampleTimestamps:&c1 gpuTimestamp:&g1];
@@ -2392,6 +2533,44 @@ static NTSTATUS wrap(void *p)
 // texture also leaves the residency set.
 static void prune_empty_tex_heaps(void);
 struct release_args { u64 handle; };
+// Whether physical-pool chunk `object` is in a residency set: it went into
+// one of `make_resident`'s two sets, and `residency_recent` hands its
+// allocations on to `residency_wraps`.
+static int pool_chunk_resident(id object)
+{
+    id<MTLAllocation> allocation = (id<MTLAllocation>)object;
+    os_unfair_lock_lock(&residency_lock);
+    int in = (residency && [residency containsAllocation:allocation])
+        || (residency_recent && [residency_recent containsAllocation:allocation])
+        || (residency_wraps && [residency_wraps containsAllocation:allocation]);
+    os_unfair_lock_unlock(&residency_lock);
+    return in;
+}
+
+// 23: makes a physical-pool chunk `make_buffer` (16) left out of the
+// residency set (`flags & 2`) resident from the next submission on: added
+// here, committed by the next submission before its command buffer. Again
+// does nothing. `ok`: it is resident.
+struct resident_args { u64 handle, ok; };
+static NTSTATUS make_resident_handle(void *p)
+{
+    struct resident_args *a = p;
+    a->ok = 0;
+    @autoreleasepool {
+        id object = OBJ(a->handle);
+        if (!object || ![object conformsToProtocol:@protocol(MTLBuffer)]) return 0;
+        if (!pool_chunk_resident(object)) {
+            make_resident((id<MTLAllocation>)object);
+            if ([(id<MTLBuffer>)object label] == POOL_LABEL) {
+                atomic_fetch_add(&pool_res_cnt, 1);
+                atomic_fetch_add(&pool_res_bytes, (u64)[(id<MTLAllocation>)object allocatedSize]);
+            }
+        }
+        a->ok = 1;
+    }
+    return 0;
+}
+
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
@@ -2405,12 +2584,23 @@ static NTSTATUS release_handle(void *p)
             && ([(id<MTLTexture>)object parentTexture] != nil || [(id<MTLTexture>)object buffer] != nil);
         if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
-            int is_wrap = 0;
+            int is_wrap = 0, is_pool = 0;
             if ([object conformsToProtocol:@protocol(MTLTexture)]) {
                 atomic_fetch_sub(&res_stex_cnt, 1);
                 atomic_fetch_sub(&res_stex_bytes, sz);
             } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
-                if ([(id<MTLBuffer>)object label] == WRAP_LABEL) {
+                if ([(id<MTLBuffer>)object label] == POOL_LABEL) {
+                    // A physical-pool chunk: in the residency set only once
+                    // `make_resident_handle` put it there.
+                    is_pool = 1;
+                    atomic_fetch_sub(&pool_cnt, 1);
+                    atomic_fetch_sub(&pool_bytes, sz);
+                    if (pool_chunk_resident(object)) {
+                        atomic_fetch_sub(&pool_res_cnt, 1);
+                        atomic_fetch_sub(&pool_res_bytes, sz);
+                        unmake_resident(object);
+                    }
+                } else if ([(id<MTLBuffer>)object label] == WRAP_LABEL) {
                     is_wrap = 1;
                     atomic_fetch_sub(&res_wrap_cnt, 1);
                     atomic_fetch_sub(&res_wrap_bytes, sz);
@@ -2419,7 +2609,9 @@ static NTSTATUS release_handle(void *p)
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
                 }
             }
-            if (is_wrap) {
+            if (is_pool) {
+                // Left the residency set above, if it was in it.
+            } else if (is_wrap) {
                 unmake_resident_wrap(object);
             } else {
                 unmake_resident(object);
@@ -6712,7 +6904,9 @@ static NTSTATUS make_buffer(void *p)
         int pooled = 0;
         // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
         // heaps; verify 16 KiB page alignment required by mach_vm_remap.
-        if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+        // `flags & 2`: a physical-pool chunk, standalone and out of the
+        // residency set until `make_resident_handle` (23).
+        if (!(a->flags & 2) && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
                 os_unfair_lock_lock(&buf_heap_lock);
@@ -6759,6 +6953,12 @@ static NTSTATUS make_buffer(void *p)
             if ((a->flags & 1) == 0) {
                 memset(b.contents, 0, a->len);
             }
+        } else if (a->flags & 2) {
+            b = [device newBufferWithLength:a->len options:opts];
+            if (!b) return 0;
+            b.label = POOL_LABEL;
+            atomic_fetch_add(&pool_cnt, 1);
+            atomic_fetch_add(&pool_bytes, (u64)b.allocatedSize);
         } else {
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
@@ -7349,6 +7549,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     rt_prebuild,
     rt_build,
     watch_op,
+    make_resident_handle,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

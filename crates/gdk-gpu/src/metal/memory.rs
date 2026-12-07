@@ -258,11 +258,22 @@ fn touch_used(w: &Wrap) {
     }
 }
 
-fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
-    let offset = va - start;
-    if !w.touched.load(Ordering::Relaxed) {
+/// Marks `w` handed to GPU work. The first time, a view of physical pages
+/// asks for the lazy pool chunks under it ([`super::pool`]) before the
+/// mark, so whoever sees it marked sees them resident.
+#[inline]
+fn mark_touched(w: &Wrap) {
+    if !w.touched.load(Ordering::Acquire) {
+        if !w.owned {
+            super::pool::touch(w.gpu, w.len as u64, super::pool::By::Wraps);
+        }
         w.touched.store(true, Ordering::Release);
     }
+}
+
+fn place_in(start: usize, w: &Wrap, va: usize) -> Place {
+    let offset = va - start;
+    mark_touched(w);
     touch_used(w);
     Place {
         handle: w.handle,
@@ -495,9 +506,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         run_start = prev_start;
     }
     let first_wrap = map.get(&run_start)?;
-    if !first_wrap.touched.load(Ordering::Relaxed) {
-        first_wrap.touched.store(true, Ordering::Release);
-    }
+    mark_touched(first_wrap);
     let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
     let mut same_section = true;
     let mut all_slices = !first_wrap.owned;
@@ -505,9 +514,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     let mut cur = run_start + first_wrap.len;
     while cur < run_end {
         let Some(next) = map.get(&cur) else { break };
-        if !next.touched.load(Ordering::Relaxed) {
-            next.touched.store(true, Ordering::Release);
-        }
+        mark_touched(next);
         if next.owned {
             all_slices = false;
         }
@@ -530,9 +537,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
                 break;
             }
-            if !prev.touched.load(Ordering::Relaxed) {
-                prev.touched.store(true, Ordering::Release);
-            }
+            mark_touched(prev);
             run_start = prev_start;
         }
         while cur < chunk_hi {
@@ -540,9 +545,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             if next.owned || cur.saturating_add(next.len) > chunk_hi {
                 break;
             }
-            if !next.touched.load(Ordering::Relaxed) {
-                next.touched.store(true, Ordering::Release);
-            }
+            mark_touched(next);
             cur += next.len;
         }
     }
@@ -1060,9 +1063,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     }
     // The run: wraps each starting where the last ended, up to `end`.
     let (&first, w) = map.range(..=va).next_back()?;
-    if !w.touched.load(Ordering::Relaxed) {
-        w.touched.store(true, Ordering::Release);
-    }
+    mark_touched(w);
     let first_handle = w.handle;
     let first_base = w.base_offset;
     let first_gpu = w.gpu;
@@ -1073,9 +1074,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     while run_end < end {
         match map.get(&run_end) {
             Some(next) => {
-                if !next.touched.load(Ordering::Relaxed) {
-                    next.touched.store(true, Ordering::Release);
-                }
+                mark_touched(next);
                 if next.owned {
                     all_slices = false;
                 }
@@ -1104,9 +1103,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
             if prev.owned || prev_start + prev.len != run_start || prev_start < chunk_lo {
                 break;
             }
-            if !prev.touched.load(Ordering::Relaxed) {
-                prev.touched.store(true, Ordering::Release);
-            }
+            mark_touched(prev);
             run_start = prev_start;
         }
         while run_end < chunk_hi {
@@ -1114,9 +1111,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
             if next.owned || run_end.saturating_add(next.len) > chunk_hi {
                 break;
             }
-            if !next.touched.load(Ordering::Relaxed) {
-                next.touched.store(true, Ordering::Release);
-            }
+            mark_touched(next);
             run_end += next.len;
         }
     }
@@ -2264,9 +2259,10 @@ pub(crate) fn debug_stats() -> String {
         state.as_ref().map_or((0, 0), |s| (s.counts.len(), s.buried.len()))
     };
     let grave_cnt = GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let (made_wraps, made_pages) = super::pool::made_by_mib();
     format!(
-        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt}",
-        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20
+        "wraps_own={wo_c}({}M) wraps_slice={ws_c}({}M) spans_root={sr_c}({}M hot10={sr_hot}) spans_buf={sb_c}({}M) spans_virt={sv_c} pin={pin_cnt}(buried={pin_buried}) grave={grave_cnt} pool_made_by(wraps={}M pages={}M)",
+        wo_b >> 20, ws_b >> 20, sr_b >> 20, sb_b >> 20, made_wraps, made_pages
     )
 }
 
@@ -2452,6 +2448,84 @@ mod tests {
         unwrap(base + PAGE, 3 * PAGE);
         unwrap(dst, 4 * PAGE);
         drop(heap);
+        // SAFETY: ours, no longer used.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(dst as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// `MACBOX_METAL_LAZY_POOL`: a section of two chunks. One view over
+    /// both is one remap; a chunk joins the residency set only when GPU
+    /// work is first handed a slice of it, then reads what the title wrote;
+    /// a range across both is a span of its own.
+    #[test]
+    fn chunked_physical_heap_makes_a_chunk_resident_when_gpu_work_first_reaches_it() {
+        let name = "chunked_physical_heap_makes_a_chunk_resident_when_gpu_work_first_reaches_it";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        if !crate::watch::rosetta() {
+            println!("SKIPPED {name}: requires Rosetta mach_vm_remap");
+            return;
+        }
+        use super::super::pool::is_resident;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 64 << 10;
+        let heap = crate::alias::MetalPhysicalHeap::chunked(m, 4 * PAGE, 2 * PAGE).expect("chunked heap");
+        let (c0, _, _) = heap.slice(0);
+        let (c1, off, _) = heap.slice(3 * PAGE);
+        assert_ne!(c0, c1, "two chunks");
+        assert_eq!(off, PAGE);
+        assert_eq!((is_resident(c0), is_resident(c1)), (Some(false), Some(false)));
+        // SAFETY: fresh 4-page VA range to remap onto `heap`.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: fresh output memory for GPU copies.
+        let dst = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(dst, 0);
+        wrap(dst, 4 * PAGE);
+        // SAFETY: `base` is ours; `heap` outlives the view.
+        assert!(unsafe { heap.alias_view(base, 0, 4 * PAGE) }, "alias_view across chunks");
+        let pieces: Vec<_> = heap.pieces(0, 4 * PAGE).collect();
+        assert_eq!(pieces.iter().map(|p| (p.0, p.1, p.2, p.3)).collect::<Vec<_>>(), [(0, 2 * PAGE, c0, 0), (2 * PAGE, 2 * PAGE, c1, 0)]);
+        for &(into, n, handle, offset, gpu) in &pieces {
+            wrap_slice(base + into, n, handle, offset, gpu);
+        }
+        for k in 0..4 {
+            // SAFETY: inside the view, and the heap's CPU view of the same pages.
+            unsafe {
+                ((base + k * PAGE) as *mut u32).write_volatile(0xc0de_0000 | k as u32);
+                assert_eq!(((heap.cpu_address() + k * PAGE) as *const u32).read_volatile(), 0xc0de_0000 | k as u32);
+            }
+        }
+        let d = translate(dst as u64, (4 * PAGE) as u64).expect("dst");
+        let mut s = super::super::Stream::default();
+        // Page 1 is in chunk 0 alone.
+        let p1 = translate((base + PAGE) as u64, 64).expect("page 1");
+        assert_eq!(p1.handle, c0);
+        assert_eq!((is_resident(c0), is_resident(c1)), (Some(true), Some(false)));
+        s.copy((p1.handle, p1.offset), (d.handle, d.offset), 64);
+        let p3 = translate((base + 3 * PAGE) as u64, 64).expect("page 3");
+        assert_eq!(p3.handle, c1);
+        assert_eq!(is_resident(c1), Some(true));
+        s.copy((p3.handle, p3.offset), (d.handle, d.offset + PAGE as u64), 64);
+        let across = translate((base + PAGE) as u64, (2 * PAGE) as u64).expect("across the chunks");
+        assert!(across.handle != c0 && across.handle != c1, "a span of its own");
+        s.copy((across.handle, across.offset), (d.handle, d.offset + 2 * PAGE as u64), (2 * PAGE) as u64);
+        let errors = m.errors();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), errors, "a Metal error");
+        // SAFETY: inside `dst`; the GPU is done.
+        let got = |at: usize| unsafe { ((dst + at) as *const u32).read_volatile() };
+        assert_eq!((got(0), got(PAGE)), (0xc0de_0001, 0xc0de_0003));
+        assert_eq!((got(2 * PAGE), got(3 * PAGE)), (0xc0de_0001, 0xc0de_0002));
+        unwrap(base, 4 * PAGE);
+        unwrap(dst, 4 * PAGE);
+        drop(heap);
+        assert_eq!(is_resident(c0), None, "gone with its section");
         // SAFETY: ours, no longer used.
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
