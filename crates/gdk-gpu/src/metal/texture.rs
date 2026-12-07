@@ -266,9 +266,22 @@ pub(crate) fn under_memory_pressure() -> bool {
     wrapped.saturating_add(tex) >= ws.saturating_mul(58) / 100
 }
 
-/// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
-/// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
+/// Whether a cached render/UAV target texture is safe to evict: only when no
+/// live descriptor-heap slot still references it (`live_slots == 0`) and it
+/// has not been touched for at least `min_target_age` frames.
+#[inline]
+fn target_evictable(target: bool, live_slots: usize, age: u64, min_target_age: u64) -> bool {
+    target && live_slots == 0 && age >= min_target_age
+}
+
+/// Evicts cold, unreferenced non-target and target `MetalTexture`s
+/// (`live_slots == 0`) from `TEXTURES`, releasing their backing slots in
+/// `tex_heaps` / `rt_heaps` back to Metal.
 pub(crate) fn evict_unused(frame: u64) {
+    evict_unused_inner(frame, None);
+}
+
+fn evict_unused_inner(frame: u64, target_high_override: Option<u64>) {
     // Size the texture cache budget from both the emulated console's memory
     // footprint and the host GPU's recommended working set: large enough to
     // keep initial-load and active-area textures warm (0 load-time evictions),
@@ -282,7 +295,7 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     let low_mem = ws > 0 && ws <= (12 << 30);
     let mid_mem = ws > 0 && ws <= (20 << 30);
-    let (unused_high, unused_low, total_high, hard_high, target_high) = if ws > 0 {
+    let (unused_high, unused_low, total_high, hard_high, mut target_high) = if ws > 0 {
         let uh = (ws / 16).clamp(128 << 20, if mid_mem { 256 << 20 } else { 512 << 20 });
         let ul = uh / 2;
         let th_floor = if low_mem { 384 << 20 } else { 512 << 20 };
@@ -295,7 +308,10 @@ pub(crate) fn evict_unused(frame: u64) {
         let th = (console_ram / 4).clamp(512 << 20, 2 << 30);
         (uh, uh / 2, th, th.saturating_add(1 << 30), 768 << 20)
     };
-    let (live_b, unused_b, target_b, pressure, mut cands, mut target_cands) = {
+    if let Some(override_high) = target_high_override {
+        target_high = override_high;
+    }
+    let (live_b, unused_b, target_b, pressure, min_target_age, mut cands, mut target_cands) = {
         let (mut lb, mut ub, mut tb) = (0u64, 0u64, 0u64);
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -318,7 +334,8 @@ pub(crate) fn evict_unused(frame: u64) {
         let over_hard = lb + ub > hard_high || pressure;
         let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
         let want_non_target = ub > unused_floor && (pressure || ub > unused_high || lb + ub > total_high);
-        let want_target = tb > (1792 << 20) || (tb > target_high && !pressure);
+        let target_trigger = target_high_override.unwrap_or(if pressure { 1792 << 20 } else { target_high });
+        let want_target = tb > target_trigger;
         if !want_non_target && !want_target {
             return;
         }
@@ -337,68 +354,25 @@ pub(crate) fn evict_unused(frame: u64) {
         } else {
             600
         };
-        let overwrite_age: u64 = if target_heavy && pressure { 45 } else { 120 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        let mut target_all: Vec<(u64, (MemoryKey, u64), usize, u64, usize)> = Vec::new();
+        let mut target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
             for (&k, t) in m {
                 let lu = t.last_used.load(Ordering::Relaxed);
                 let ls = t.live_slots.load(Ordering::Acquire);
+                let age = frame.saturating_sub(lu);
                 if t.target {
-                    if want_target {
-                        target_all.push((lu, k, t.memory, t.est_bytes, ls));
+                    if want_target && target_evictable(true, ls, age, min_target_age) {
+                        target_cands.push((lu, k, t.memory, t.est_bytes));
                     }
-                } else if want_non_target && ls == 0 && frame.saturating_sub(lu) >= min_age {
+                } else if want_non_target && ls == 0 && age >= min_age {
                     cands.push((lu, k, t.memory, t.est_bytes));
                 }
             }
         }
-        // Identify render targets that are safe to evict:
-        // 1. Unreferenced (`live_slots == 0`) targets older than `min_target_age`.
-        // 2. Aliased targets whose console memory `[mem, mem + est_bytes)` was
-        //    physically overwritten by a newer target (`newer.last_used > lu`)
-        //    and untouched for `>= 120` frames (mathematically dead even if a
-        //    stale bindless descriptor slot still names them).
-        // 3. Large (`>= 2 MiB`) cold targets untouched for `>= 600` frames
-        //    (menus, loading screens, previous scenes; small LUTs/probes stay).
-        let mut target_cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
-        if want_target && !target_all.is_empty() {
-            // Sort by console memory start for O(N log N) overlap detection.
-            let mut by_addr: Vec<(usize, usize, u64)> = target_all
-                .iter()
-                .filter(|&&(_, _, mem, sz, _)| mem != 0 && sz > 0)
-                .map(|&(lu, _, mem, sz, _)| (mem, mem.saturating_add(sz as usize), lu))
-                .collect();
-            by_addr.sort_unstable_by_key(|&(s, _, _)| s);
-            for &(lu, k, mem, sz, ls) in &target_all {
-                let age = frame.saturating_sub(lu);
-                if ls == 0 && age >= min_target_age {
-                    target_cands.push((lu, k, mem, sz));
-                    continue;
-                }
-                if mem != 0 && sz > 0 && age >= overwrite_age {
-                    let end = mem.saturating_add(sz as usize);
-                    // Check if any target starting before `end` overlaps `[mem, end)` with a newer `last_used`.
-                    let upper = by_addr.partition_point(|&(s, _, _)| s < end);
-                    let mut overwritten = false;
-                    for &(os, oe, olu) in by_addr[..upper].iter().rev() {
-                        if oe <= mem && os.saturating_add(64 << 20) < mem {
-                            break;
-                        }
-                        if os < end && oe > mem && olu > lu {
-                            overwritten = true;
-                            break;
-                        }
-                    }
-                    if overwritten {
-                        target_cands.push((lu, k, mem, sz));
-                    }
-                }
-            }
-        }
-        (lb, ub, tb, pressure, cands, target_cands)
+        (lb, ub, tb, pressure, min_target_age, cands, target_cands)
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
@@ -519,8 +493,12 @@ pub(crate) fn evict_unused(frame: u64) {
             if let Some(m) = map.as_mut() {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
-                        let age = frame.saturating_sub(t.last_used.load(Ordering::Relaxed));
-                        t.target && (age >= 120)
+                        target_evictable(
+                            t.target,
+                            t.live_slots.load(Ordering::Acquire),
+                            frame.saturating_sub(t.last_used.load(Ordering::Relaxed)),
+                            min_target_age,
+                        )
                     });
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
@@ -2330,7 +2308,9 @@ impl MetalTexture {
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
     pub(crate) fn gpu_wrote(&self) {
-        self.written.store(crate::frame::current(), Ordering::Relaxed);
+        let f = crate::frame::current();
+        self.written.store(f, Ordering::Relaxed);
+        self.touch(f);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
     }
@@ -3063,5 +3043,55 @@ mod tests {
         drop(tex);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn target_evictable_requires_zero_live_slots_and_cold_age() {
+        assert!(!target_evictable(true, 1, 10_000, 300), "live-slotted targets must not be evicted");
+        assert!(!target_evictable(true, 0, 299, 300), "recently used unreferenced targets must stay");
+        assert!(target_evictable(true, 0, 300, 300), "cold unreferenced targets are evictable");
+        assert!(!target_evictable(false, 0, 10_000, 300), "non-targets follow non-target eviction");
+    }
+
+    #[test]
+    fn gpu_wrote_refreshes_last_used_and_live_slotted_target_survives_evict_unused() {
+        let name = "gpu_wrote_refreshes_last_used_and_live_slotted_target_survives_evict_unused";
+        let Some(_) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        const R32_FLOAT: u32 = 41;
+        let res = crate::resource::test_texture(256, 256, R32_FLOAT, 0);
+        let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
+        desc.flags = RENDER_TARGET | UNORDERED;
+        // SAFETY: a fresh allocation of ours.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mem.is_null());
+        let tex = texture_of(mem as usize, &desc, 0).expect("Metal target texture");
+        assert!(tex.target);
+
+        tex.last_used.store(u64::MAX, Ordering::Relaxed);
+        tex.gpu_wrote();
+        let cur = tex.written.load(Ordering::Relaxed);
+        assert_ne!(cur, u64::MAX);
+        assert_eq!(tex.last_used.load(Ordering::Relaxed), cur, "gpu_wrote must refresh last_used");
+
+        // While a live descriptor-heap slot still references the target, even an
+        // ancient `last_used` under tight target budget must never evict it.
+        assert!(!add_slot(&tex));
+        tex.last_used.store(0, Ordering::Relaxed);
+        evict_unused_inner(cur.saturating_add(10_000), Some(1));
+        assert!(!tex.is_evicted(), "live-slotted target must survive evict_unused");
+
+        // Once unreferenced and cold beyond `min_target_age`, eviction proceeds.
+        remove_slot(&tex);
+        tex.last_used.store(0, Ordering::Relaxed);
+        evict_unused_inner(cur.saturating_add(10_000), Some(1));
+        assert!(tex.is_evicted(), "cold unreferenced target should evict once live_slots == 0");
+
+        forget_at(mem as u64);
+        drop(tex);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(mem, 0, MEM_RELEASE) };
     }
 }
