@@ -145,6 +145,10 @@ static _Atomic u64 archive_dropped;
 // cannot serialize. Touched only on `archive_save_queue`.
 typedef void (^archive_add_block)(id<MTLBinaryArchive>, NSString *);
 static NSMutableArray<archive_add_block> *archive_unsaved[ARCHIVE_KINDS];
+// A kind no longer saved this session: a rescue found none of at least
+// `ARCHIVE_GIVE_UP_AT` new pipelines of it serializes.
+static _Atomic int archive_kind_off[ARCHIVE_KINDS];
+static const NSUInteger ARCHIVE_GIVE_UP_AT = 16;
 static int gpu_family;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
@@ -315,39 +319,41 @@ static id<MTLBinaryArchive> archive_rebuilt(int kind, NSArray<archive_add_block>
     return a;
 }
 
-// Most rebuilds one rescue tries: enough to find a few bad pipelines among
-// a shard's unsaved ones by halving.
-static const int ARCHIVE_RESCUE_TRIES = 48;
+// Most unsaved pipelines one rescue tests alone; past them, the rest are
+// dropped.
+static const NSUInteger ARCHIVE_RESCUE_MAX = 256;
 
-// Splits `adds` until each part serializes after `good` (then joins it);
-// a part of one pipeline that does not is dropped. Sets `*transient` and
-// stops on a compiler-service error, which says nothing of the pipelines.
-static void archive_sift(int kind, NSArray<archive_add_block> *adds, NSMutableArray<archive_add_block> *good,
-                         NSMutableArray<archive_add_block> *dropped, NSURL *tmp, int *tries, int *transient)
+// Sorts `adds` by whether each pipeline serializes alone in an empty
+// archive: one small serialization each, whatever share of them is bad.
+// Sets `*transient` and stops on a compiler-service error, which says
+// nothing of the pipelines.
+static void archive_sort(int kind, NSArray<archive_add_block> *adds, NSMutableArray<archive_add_block> *good,
+                         NSMutableArray<archive_add_block> *dropped, NSURL *tmp, int *transient)
 {
-    if (adds.count == 0 || *transient) return;
-    if (*tries >= ARCHIVE_RESCUE_TRIES) {
-        [dropped addObjectsFromArray:adds];
-        return;
+    for (archive_add_block add in adds) {
+        if (*transient) return;
+        if (good.count + dropped.count >= ARCHIVE_RESCUE_MAX) {
+            [dropped addObject:add];
+            continue;
+        }
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLBinaryArchive> alone = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+            if (!alone) {
+                [dropped addObject:add];
+                continue;
+            }
+            add(alone, write_archive_path[kind]);
+            err = nil;
+            if ([alone serializeToURL:tmp error:&err]) {
+                [good addObject:add];
+            } else if (is_transient_compiler_error(err)) {
+                *transient = 1;
+            } else {
+                [dropped addObject:add];
+            }
+        }
     }
-    (*tries)++;
-    id<MTLBinaryArchive> a = archive_rebuilt(kind, [good arrayByAddingObjectsFromArray:adds]);
-    NSError *err = nil;
-    if (a && [a serializeToURL:tmp error:&err]) {
-        [good addObjectsFromArray:adds];
-        return;
-    }
-    if (is_transient_compiler_error(err)) {
-        *transient = 1;
-        return;
-    }
-    if (adds.count == 1) {
-        [dropped addObjectsFromArray:adds];
-        return;
-    }
-    NSUInteger half = adds.count / 2;
-    archive_sift(kind, [adds subarrayWithRange:NSMakeRange(0, half)], good, dropped, tmp, tries, transient);
-    archive_sift(kind, [adds subarrayWithRange:NSMakeRange(half, adds.count - half)], good, dropped, tmp, tries, transient);
 }
 
 // `kind`'s write archive would not serialize: one pipeline in it can poison
@@ -362,10 +368,19 @@ static int archive_rescue_on_queue(int kind, NSString *tmp, int *transient)
     NSMutableArray<archive_add_block> *good = [NSMutableArray new];
     NSMutableArray<archive_add_block> *dropped = [NSMutableArray new];
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    int tries = 0;
-    archive_sift(kind, adds, good, dropped, tmp_url, &tries, transient);
+    archive_sort(kind, adds, good, dropped, tmp_url, transient);
     unlink(tmp.UTF8String);
     if (*transient) return 0;
+    if (good.count == 0 && adds.count >= ARCHIVE_GIVE_UP_AT) {
+        // Not one of them serializes: this session's pipelines of this kind
+        // are not worth the archiver's time. Its shards on disk still load.
+        atomic_store(&archive_kind_off[kind], 1);
+        atomic_fetch_add(&archive_dropped, dropped.count);
+        [archive_unsaved[kind] removeAllObjects];
+        fprintf(stderr, "macbox_metal: binary archive %s: none of %lu new pipelines serializes; no more of this kind are saved this session\n",
+                write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)adds.count);
+        return 0;
+    }
     id<MTLBinaryArchive> rebuilt = archive_rebuilt(kind, good);
     NSError *err = nil;
     if (!rebuilt || ![rebuilt serializeToURL:tmp_url error:&err]) {
@@ -380,9 +395,9 @@ static int archive_rescue_on_queue(int kind, NSString *tmp, int *transient)
     write_archive[kind] = rebuilt;
     [archive_unsaved[kind] removeAllObjects];
     atomic_fetch_add(&archive_dropped, dropped.count);
-    fprintf(stderr, "macbox_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize (%d rebuilds)\n",
+    fprintf(stderr, "macbox_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
             write_archive_path[kind].lastPathComponent.UTF8String ?: "?", (unsigned long)good.count,
-            (unsigned long)adds.count, (unsigned long)dropped.count, tries);
+            (unsigned long)adds.count, (unsigned long)dropped.count);
     return 1;
 }
 
@@ -480,7 +495,7 @@ static int archive_write_enabled(void)
 
 static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, NSString *))
 {
-    if (!archive_write_enabled()) return;
+    if (!archive_write_enabled() || atomic_load(&archive_kind_off[kind])) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 4096) {
         atomic_fetch_sub(&archive_pending, 1);
         return;
