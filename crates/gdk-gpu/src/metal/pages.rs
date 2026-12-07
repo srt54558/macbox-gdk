@@ -389,10 +389,44 @@ impl Owners {
 
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
+#[track_caller]
 pub(crate) fn name_buffer(start: u64, len: u64) {
+    name_buffer_for(start, len, len, std::panic::Location::caller());
+}
+
+/// [`name_buffer`] for a use of `asked` bytes of it at `from`.
+fn name_buffer_for(start: u64, len: u64, asked: u64, from: &'static std::panic::Location<'static>) {
     let mut o = owners();
     if o.named.insert((start, len)) {
+        let before = super::pool::made_by_pages();
         o.cover(start, len, 1);
+        note_named("buffer", start, len, asked, super::pool::made_by_pages() - before, from);
+    }
+}
+
+/// Naming at least this much of the lazy physical pool resident at once is
+/// logged ([`note_named`]).
+const NAMED_POOL_LOG: u64 = 16 << 20;
+
+/// Logs a naming that made `pool` bytes of lazy pool chunks resident: the
+/// memory named (`what`, `len` bytes at `start`), the bytes the use asked
+/// for, and where it was named. Called under the owners' lock, which every
+/// page-table naming takes, so `pool` is this naming's alone.
+fn note_named(what: &str, start: u64, len: u64, asked: u64, pool: u64, from: &std::panic::Location<'_>) {
+    if pool < NAMED_POOL_LOG {
+        return;
+    }
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 200 {
+        tracing::info!(
+            what,
+            start = format_args!("{start:#x}"),
+            mib = len >> 20,
+            asked_kib = asked >> 10,
+            pool_mib = pool >> 20,
+            from = %from,
+            "metal pool: naming title memory in the page table made physical-pool chunks resident"
+        );
     }
 }
 
@@ -408,21 +442,26 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 /// Names the memory draws use at `address` (`len` bytes), as the D3D12 path
 /// copies it on first use: the title buffer holding it, else a window of
 /// [`WINDOW`] bytes around it, kept for the run.
+#[track_caller]
 pub(crate) fn name_holding(address: u64, len: u64) {
+    let from = std::panic::Location::caller();
     if address < 0x10000 || address >= TOP {
         return;
     }
     if is_page_covered(address) {
         return;
     }
+    let asked = len;
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
-        name_buffer(start, len);
+        name_buffer_for(start, len, asked, from);
         return;
     }
     let mut o = owners();
     let start = address & !(WINDOW - 1);
     if o.windows.insert(start) {
+        let before = super::pool::made_by_pages();
         o.cover(start, WINDOW, 1);
+        note_named("window", start, WINDOW, asked, super::pool::made_by_pages() - before, from);
     }
 }
 

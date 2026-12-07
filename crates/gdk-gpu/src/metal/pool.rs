@@ -105,6 +105,11 @@ pub(crate) fn touch(gpu: u64, len: u64, by: By) {
     }
 }
 
+/// Chunk bytes made resident through page tables so far.
+pub(crate) fn made_by_pages() -> u64 {
+    MADE_BY[By::Pages as usize].load(Ordering::Relaxed)
+}
+
 /// For the memory breakdown: chunk MiB made resident through wraps, then
 /// through page tables.
 pub(crate) fn made_by_mib() -> (u64, u64) {
