@@ -140,6 +140,14 @@ if (( installed )); then
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
   install -m 755 dlls/winecoreaudio.drv/winecoreaudio.so "$PREFIX/lib/wine/x86_64-unix/winecoreaudio.so"
   install -m 644 dlls/dbghelp/x86_64-windows/dbghelp.dll "$PREFIX/lib/wine/x86_64-windows/dbghelp.dll"
+  # Refresh existing prefixes: Wine copies PE builtins into drive_c/windows/system32
+  # only when share/wine/wine.inf is newer than .update-timestamp.
+  if [[ -f $PREFIX/share/wine/wine.inf ]]; then
+    touch "$PREFIX/share/wine/wine.inf"
+  fi
+  if [[ -d $ALIAS/wineprefix/drive_c/windows/system32 ]]; then
+    install -m 644 dlls/dbghelp/x86_64-windows/dbghelp.dll "$ALIAS/wineprefix/drive_c/windows/system32/dbghelp.dll"
+  fi
   # Replace the inode so Rosetta cannot retain an old cached code signature.
   install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$PREFIX/lib/"
 else
