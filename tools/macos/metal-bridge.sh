@@ -4784,13 +4784,17 @@ static NTSTATUS submit(void *p)
                 // supplied so unrelated concurrent waves keep overlapping.
                 u64 n_res = (res_barrier && len > 1 && len <= 9) ? (len - 1) : 0;
                 id<MTLResource> bres[8];
-                if (n_res) {
-                    for (u64 ri = 0; ri < n_res; ri++) {
-                        id obj = OBJ(o[ri]);
-                        if (!obj) { n_res = 0; break; }
-                        bres[ri] = obj;
-                    }
+                // Title ranges can resolve to the same Metal resource. Deduplicate
+                // here, after submission has resolved every recorded range.
+                u64 unique_res = 0;
+                for (u64 ri = 0; ri < n_res; ri++) {
+                    id<MTLResource> obj = OBJ(o[ri]);
+                    if (!obj) { unique_res = 0; break; }
+                    u64 j = 0;
+                    while (j < unique_res && bres[j] != obj) j++;
+                    if (j == unique_res) bres[unique_res++] = obj;
                 }
+                n_res = unique_res;
                 if (compute && compute_dirty) {
                     if (header & K_BARRIER_NO_COMPUTE) {
                         st_bc_skip++;

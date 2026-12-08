@@ -521,7 +521,9 @@ impl ComputeWave {
             return;
         }
         for &item in res {
-            if !self.pending_barrier_res.iter().any(|&(h, _)| h == item.0) {
+            // Different title ranges can resolve to the same Metal handle now
+            // and to different handles when the recorded list is submitted.
+            if !self.pending_barrier_res.contains(&item) {
                 if self.pending_barrier_res.len() >= 8 {
                     self.pending_barrier_global = true;
                     self.pending_barrier_res.clear();
@@ -620,7 +622,7 @@ impl ComputeWave {
                 self.buf_write_handles.clear();
             } else if !self.buf_write_handles_overflow {
                 for &item in &acc.buf_write_handles {
-                    if !self.buf_write_handles.iter().any(|&(h, _)| h == item.0) {
+                    if !self.buf_write_handles.contains(&item) {
                         if self.buf_write_handles.len() >= 8 {
                             self.buf_write_handles_overflow = true;
                             self.buf_write_handles.clear();
@@ -1302,9 +1304,10 @@ impl Recording {
                                 if is_uav {
                                     acc.buf_writes.push(range);
                                     if pl.handle != 0 && pl.left as u64 >= len && !acc.buf_write_handles_overflow {
-                                        if !acc.buf_write_handles.iter().any(|&(h, _)| h == pl.handle) {
+                                        let item = (pl.handle, Some((address, len)));
+                                        if !acc.buf_write_handles.contains(&item) {
                                             if acc.buf_write_handles.len() < 8 {
-                                                acc.buf_write_handles.push((pl.handle, Some((address, len))));
+                                                acc.buf_write_handles.push(item);
                                             } else {
                                                 acc.buf_write_handles_overflow = true;
                                                 acc.buf_write_handles.clear();
@@ -1425,7 +1428,7 @@ impl Recording {
                 // Remove synchronized handles from the active wave so later
                 // dispatches do not repeatedly re-barrier the same writes.
                 if emit_scope & 1 != 0 && !self.wave.unk_buf_w {
-                    self.wave.buf_write_handles.retain(|&(h, _)| !res.iter().any(|&(rh, _)| rh == h));
+                    self.wave.buf_write_handles.retain(|item| !res.contains(item));
                     if self.wave.buf_write_handles.is_empty() && !self.wave.buf_write_handles_overflow {
                         self.wave.buf_writes.clear();
                     }
@@ -3166,7 +3169,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     if h == 0 {
                         return false;
                     }
-                    if !res_handles.iter().any(|&(eh, _)| eh == h) {
+                    if !res_handles.contains(&(h, fix)) {
                         if res_handles.len() >= 8 {
                             return false;
                         }
@@ -3489,7 +3492,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     if h == 0 {
                         return false;
                     }
-                    if !res_handles.iter().any(|&(eh, _)| eh == h) {
+                    if !res_handles.contains(&(h, fix)) {
                         if res_handles.len() >= 8 {
                             return false;
                         }
@@ -4862,6 +4865,27 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deferred_barrier_keeps_both_buffer_ranges_when_their_wrap_splits() {
+        let mut r = Recording::default();
+        let ranges = [(17, Some((0x1000, 64))), (17, Some((0x2000, 64)))];
+        r.wave.pending_barrier_scope = 1;
+        r.wave.merge_barrier_res(&ranges);
+        r.wave.merge_barrier_res(&[ranges[0]]);
+        r.flush_compute_wave();
+
+        let (words, _) = r.current.stream.resolved(|address, len, _| {
+            assert_eq!(len, 64);
+            let handle = match address {
+                0x1000 => 17,
+                0x2000 => 29,
+                _ => panic!("unexpected barrier address"),
+            };
+            (handle, 0, 0, 0, None)
+        }).expect("the second range is resolved to a new Metal resource");
+        assert_eq!(&words[1..], &[17, 29]);
+    }
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
 
