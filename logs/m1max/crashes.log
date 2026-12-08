@@ -1,0 +1,38 @@
+unix time 1796576741, process 32
+MacBox: unhandled exception 0xc0000005 at macbox-image-b99f876b74d4a77f.dll+0x164a298 (read 0x2c: nothing mapped there)
+  rax 0x0 rbx 0x0 rcx 0x3090981 rdx 0x6ffff76abca0 rsi 0x6ffff76abca0 rdi 0x0 rsp 0x356fb20 rbp 0x5
+  r8 0x6ffff76ac1a8 r9 0x7f r10 0xf000 r11 0x0 r12 0x162268080 r13 0x2 r14 0x0 r15 0x0
+  #0  macbox-image-b99f876b74d4a77f.dll+0x164a298
+  #1  macbox-image-b99f876b74d4a77f.dll+0x35f08f0
+  #2  macbox-image-b99f876b74d4a77f.dll+0x256fbdf
+  #3  macbox-image-b99f876b74d4a77f.dll+0x221c29c
+  #4  macbox-image-b99f876b74d4a77f.dll+0x2215eca
+  #5  kernel32.dll+0x114a9
+  #6  ntdll.dll+0x10da3
+  host: VirtualApple @ 2.50GHz, Windows 10.0.19045
+
+unix time 1796576745, process 32
+MacBox: unhandled exception 0xc0000005 at dbghelp.dll+0x2201e (read 0x74693a3a6563696c: outside the address space)
+  rax 0xaf2e2440 rbx 0x0 rcx 0x74693a3a6563696c rdx 0x0 rsi 0xaf2dd570 rdi 0xaf2dd558 rsp 0x266ddd0 rbp 0xaeeba6f0
+  r8 0x0 r9 0xaf2e2440 r10 0x8 r11 0xaeeba350 r12 0x266e4a0 r13 0x962330a0 r14 0x846875b4 r15 0x7fa54a00
+  #0  dbghelp.dll+0x2201e
+  #1  dbghelp.dll+0x21110
+  #2  dbghelp.dll+0x21330
+  #3  dbghelp.dll+0x21810
+  #4  dbghelp.dll+0x2006d
+  #5  dbghelp.dll+0x1c71f
+  #6  dbghelp.dll+0x1e8bd
+  #7  dbghelp.dll+0x4a41f
+  #8  dbghelp.dll+0x37c50
+  #9  dbghelp.dll+0x9da8
+  #10 dbghelp.dll+0x4d102
+  #11 dbghelp.dll+0x3f0e
+  #12 dbghelp.dll+0x38184
+  #13 dbghelp.dll+0x96d9
+  #14 dbghelp.dll+0x4ce0
+  #15 macbox-image-b99f876b74d4a77f.dll+0x55e971a
+  #16 macbox-image-b99f876b74d4a77f.dll+0x55e8b9f
+  #17 kernel32.dll+0x114a9
+  #18 ntdll.dll+0x10da3
+  host: VirtualApple @ 2.50GHz, Windows 10.0.19045
+
