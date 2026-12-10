@@ -159,8 +159,17 @@ fn noted_target(text: &str) -> Option<u64> {
 }
 
 pub(crate) fn run(image: &Path) -> Result<()> {
-    let objdump = ["llvm-objdump", "/opt/homebrew/opt/llvm/bin/llvm-objdump"]
-        .into_iter()
+    let brew_objdump = std::env::var("HOMEBREW_PREFIX")
+        .ok()
+        .or_else(|| {
+            let out = Command::new("brew").arg("--prefix").output().ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        })
+        .map(|prefix| format!("{prefix}/opt/llvm/bin/llvm-objdump"));
+    let objdump = std::iter::once("llvm-objdump".to_owned())
+        .chain(brew_objdump)
         .find(|o| {
             Command::new(o)
                 .arg("--version")

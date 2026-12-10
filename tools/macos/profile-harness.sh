@@ -394,7 +394,8 @@ if [ -z "$OUT" ]; then
 fi
 mkdir -p "$OUT"
 
-export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+BREW_PREFIX="${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}"
+export PATH="$BREW_PREFIX/opt/rustup/bin:$HOME/.cargo/bin:$BREW_PREFIX/bin:$PATH"
 export MACBOX_METAL_STATS="$STATS_LEVEL"
 export MACBOX_PHYSICAL_MAP_STATS="${MACBOX_PHYSICAL_MAP_STATS:-1}"
 export MACBOX_METAL_FRAME_TRACE="${MACBOX_METAL_FRAME_TRACE:-1}"

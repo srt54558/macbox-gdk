@@ -92,13 +92,13 @@ case "$1" in
     test)
         shift
         cd "$ROOT"
-        export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+        export PATH="$HOME/.cargo/bin:${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}/opt/rustup/bin:$PATH"
         cargo xtask policy
         exec sh tools/macos/test-metal.sh "$@"
         ;;
     precompile)
         shift
-        export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+        export PATH="$HOME/.cargo/bin:${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}/opt/rustup/bin:$PATH"
         export MACBOX_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
         export MACBOX_METAL_CACHE="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
         PC_ARGS=""
@@ -594,7 +594,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     exit 0
 fi
 
-export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="$HOME/.cargo/bin:${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}/opt/rustup/bin:$PATH"
 
 if [ "$EXECUTE" -eq 1 ] && [ -n "$CONSOLE" ]; then
     exec sh "$ROOT/tools/macos/run.sh" run --execute --console "$CONSOLE" "$TARGET_EXE" "$@"
