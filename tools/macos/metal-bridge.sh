@@ -781,10 +781,12 @@ static void stats_maybe_report_locked(void)
     os_unfair_lock_lock(&residency_lock);
     u64 res_allocs = (residency ? residency.allocationCount : 0)
         + (residency_wraps ? residency_wraps.allocationCount : 0)
-        + (residency_recent ? residency_recent.allocationCount : 0);
+        + (residency_recent ? residency_recent.allocationCount : 0)
+        + (residency_rt ? residency_rt.allocationCount : 0);
     u64 res_bytes = (residency ? residency.allocatedSize : 0)
         + (residency_wraps ? residency_wraps.allocatedSize : 0)
-        + (residency_recent ? residency_recent.allocatedSize : 0);
+        + (residency_recent ? residency_recent.allocatedSize : 0)
+        + (residency_rt ? residency_rt.allocatedSize : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 gap_ns = atomic_exchange(&gstats_gpu_gap_ns, 0);
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
@@ -1005,10 +1007,12 @@ static void say_memory(const char *when)
     os_unfair_lock_lock(&residency_lock);
     u64 resident = (residency ? residency.allocatedSize : 0)
         + (residency_wraps ? residency_wraps.allocatedSize : 0)
-        + (residency_recent ? residency_recent.allocatedSize : 0);
+        + (residency_recent ? residency_recent.allocatedSize : 0)
+        + (residency_rt ? residency_rt.allocatedSize : 0);
     u64 count = (residency ? residency.allocationCount : 0)
         + (residency_wraps ? residency_wraps.allocationCount : 0)
-        + (residency_recent ? residency_recent.allocationCount : 0);
+        + (residency_recent ? residency_recent.allocationCount : 0)
+        + (residency_rt ? residency_rt.allocationCount : 0);
     os_unfair_lock_unlock(&residency_lock);
     u64 refused = atomic_load(&wrap_refused_total);
     u64 locked = atomic_load(&mlock_locked_bytes);
@@ -1239,6 +1243,7 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
         if (residency) [cb useResidencySet:residency];
         if (residency_wraps) [cb useResidencySet:residency_wraps];
         if (residency_recent) [cb useResidencySet:residency_recent];
+        if (residency_rt) [cb useResidencySet:residency_rt];
     }
 }
 
@@ -2293,7 +2298,17 @@ struct fg_snap_args {
     uint32_t src_w, src_h;
     float mv_sx, mv_sy;
     uint32_t depth_rev, _pad;
+    uint32_t qx, rx, qy, ry;
 };
+
+static inline void fg_snap_ratio(uint32_t src, uint32_t dst, uint32_t *q_out, uint32_t *r_out)
+{
+    if (dst == 0) { *q_out = 0; *r_out = 0; return; }
+    uint32_t q = src / dst;
+    uint32_t rem = src % dst;
+    *q_out = q;
+    *r_out = rem ? (uint32_t)((((uint64_t)rem << 32) + (uint64_t)(dst - 1u)) / (uint64_t)dst) : 0u;
+}
 
 // Combined single-pass compute pipeline for MetalFX Frame Interpolation:
 // resamples active DRS rect `src_w x src_h` into fixed `dst_w x dst_h` (avoiding
@@ -2310,7 +2325,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     static NSString *const src =
         @"#include <metal_stdlib>\n"
         @"using namespace metal;\n"
-        @"struct FgSnapArgs { uint dst_w; uint dst_h; uint src_w; uint src_h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; };\n"
+        @"struct FgSnapArgs { uint dst_w; uint dst_h; uint src_w; uint src_h; float mv_sx; float mv_sy; uint depth_rev; uint _pad; uint qx; uint rx; uint qy; uint ry; };\n"
         @"static inline bool mv_is_bad(float4 mv, FgSnapArgs a) {\n"
         @"    float2 px = mv.xy * float2(a.mv_sx, a.mv_sy);\n"
         @"    return !isfinite(mv.x) || !isfinite(mv.y)\n"
@@ -2350,8 +2365,8 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
         @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
         @"        ? gid\n"
-        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
-        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"        : uint2(min(a.src_w - 1u, gid.x * a.qx + mulhi(gid.x, a.rx)),\n"
+        @"                min(a.src_h - 1u, gid.y * a.qy + mulhi(gid.y, a.ry)));\n"
         @"    float d0 = src_d.read(sp);\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
@@ -2442,8 +2457,8 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    if (gid.x >= a.dst_w || gid.y >= a.dst_h) return;\n"
         @"    uint2 sp = (a.src_w == a.dst_w && a.src_h == a.dst_h)\n"
         @"        ? gid\n"
-        @"        : uint2(min(a.src_w - 1u, (gid.x * a.src_w) / a.dst_w),\n"
-        @"                min(a.src_h - 1u, (gid.y * a.src_h) / a.dst_h));\n"
+        @"        : uint2(min(a.src_w - 1u, gid.x * a.qx + mulhi(gid.x, a.rx)),\n"
+        @"                min(a.src_h - 1u, gid.y * a.qy + mulhi(gid.y, a.ry)));\n"
         @"    float d0 = src_d.read(sp).r;\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
         @"    dst_d.write(float4(d_clean, 0.0f, 0.0f, 1.0f), gid);\n"
@@ -3735,6 +3750,9 @@ static struct {
     void (*ShaderDetection)(IRCompiler *, bool);
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
+// Apple's libmetalirconverter is not thread-safe across concurrent in-process
+// IRCompilerAllocCompileAndLink calls; serialize cold cache-miss conversions.
+static pthread_mutex_t msc_compile_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int load_converter(char *err, size_t errlen)
 {
@@ -4036,12 +4054,14 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        pthread_mutex_lock(&msc_compile_lock);
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler, ir_checked(dxil, len), dxil_has_fp64(dxil, len), mode);
         if (dual) {
             if (!ir.DualSource) {
                 snprintf(err, errlen, "this converter has no dual-source blending");
                 ir.CompilerDestroy(compiler);
+                pthread_mutex_unlock(&msc_compile_lock);
                 return nil;
             }
             // IRDualSourceBlendingConfigurationForceEnabled.
@@ -4051,6 +4071,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
                 snprintf(err, errlen, "this converter has no geometry emulation");
                 ir.CompilerDestroy(compiler);
+                pthread_mutex_unlock(&msc_compile_lock);
                 return nil;
             }
             ir.EnableEmulation(compiler, true);
@@ -4073,6 +4094,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             if (e) ir.ErrorDestroy(e);
             if (in) ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
+            pthread_mutex_unlock(&msc_compile_lock);
             return nil;
         }
         int stage = ir.ObjectStage(out);
@@ -4098,6 +4120,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        pthread_mutex_unlock(&msc_compile_lock);
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
@@ -6509,7 +6532,14 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
-                    da.clearDepth = as_float(dp[3]);
+                    double cd = as_float(dp[3]);
+                    if (da.texture.pixelFormat == MTLPixelFormatDepth16Unorm && cd > 0.0 && cd < 1.0) {
+                        // Snap with a quarter-unit margin so midpoint clears (e.g. 0.5 -> 32768)
+                        // match shader D16 unorm quantization on Apple GPUs.
+                        cd = (floor(cd * 65535.0 + 0.5) + 0.25) / 65535.0;
+                        if (cd > 1.0) cd = 1.0;
+                    }
+                    da.clearDepth = cd;
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
@@ -6593,13 +6623,13 @@ static NTSTATUS submit(void *p)
             }
             case K_END_PASS:
                 if (merge_passes && render && has_cur_pass && at + len < a->words) {
-                    // Peek past intervening K_BARRIER words (e.g. segment joins or
-                    // non-target transitions) so consecutive same-target render passes
-                    // stay in one Metal tile-memory encoder.
+                    // Peek past intervening non-render K_BARRIER words so consecutive
+                    // same-target render passes stay in one Metal tile-memory encoder,
+                    // while explicit target/render barriers still flush tile memory.
                     u64 peek = at + len;
                     while (peek < a->words) {
                         u64 ph = w[peek], pl = (ph >> 16) & 0xffff, pk = ph & 0xffff;
-                        if (pk == K_BARRIER && pl > 0 && peek + pl <= a->words) {
+                        if (pk == K_BARRIER && (ph & K_BARRIER_NO_RENDER) != 0 && pl > 0 && peek + pl <= a->words) {
                             peek += pl;
                         } else {
                             break;
@@ -7316,6 +7346,9 @@ static NTSTATUS submit(void *p)
                             if (snap_d && snap_m) {
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                uint32_t qx, rx, qy, ry;
+                                fg_snap_ratio((uint32_t)sw, (uint32_t)dw, &qx, &rx);
+                                fg_snap_ratio((uint32_t)sh, (uint32_t)dh, &qy, &ry);
                                 struct fg_snap_args sa = {
                                     (uint32_t)dw,
                                     (uint32_t)dh,
@@ -7325,6 +7358,7 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
                                     0u,
+                                    qx, rx, qy, ry,
                                 };
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -7510,6 +7544,7 @@ static NTSTATUS submit(void *p)
                                         isfinite(cmd_mv_sy) ? cmd_mv_sy : 1.0f,
                                         depth_rev ? 1u : 0u,
                                         0u,
+                                        1u, 0u, 1u, 0u,
                                     };
                                     COMPUTE
                                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -8270,7 +8305,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        NSUInteger req_sz = sa.size > heap_bytes ? sa.size : heap_bytes;
+        // Under Rosetta 2, round MTLHeap.size up to a 16 KiB multiple to match
+        // Apple Silicon physical page granularity.
+        hd.size = (req_sz + 16383ull) & ~16383ull;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
@@ -8292,6 +8330,20 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+
+static inline int is_depth_stencil_format(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
+        return 1;
+    default:
+        return 0;
+    }
+}
 
 static NTSTATUS make_texture(void *p)
 {
@@ -8319,7 +8371,9 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        // Keep persistent depth/stencil textures on dedicated device allocations
+        // rather than MTLHeap pools to avoid Metal driver stability issues.
+        if (a->storage == MTLStorageModePrivate && !is_depth_stencil_format(d.pixelFormat)) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
