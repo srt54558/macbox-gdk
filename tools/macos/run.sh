@@ -12,10 +12,20 @@
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
 # are converted to Wine Z:\... paths automatically.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
+#
+# When dist/gdk-run.exe exists (tools/macos/dist.sh), that release build and
+# its Metal bridge run as they are, without Cargo. MACBOX_BUILD=1 (or
+# MACBOX_DIAGNOSTICS=1) builds from source instead; MACBOX_DIST picks
+# another dist folder.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 TARGET=x86_64-pc-windows-gnullvm
+DIST="${MACBOX_DIST:-$ROOT/dist}"
+USE_DIST=0
+if [ "${MACBOX_BUILD:-0}" != 1 ] && [ "${MACBOX_DIAGNOSTICS:-0}" != 1 ] && [ -f "$DIST/gdk-run.exe" ]; then
+    USE_DIST=1
+fi
 export PATH="${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}/opt/rustup/bin:$PATH"
 
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
@@ -39,7 +49,7 @@ WINE_LIB="$(dirname "$WINE")/../lib"
 
 # Build the D3DMetal DXC helper if available so build-time shader probes work.
 DXC_LIB="${DXC_LIB:-$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib}"
-if [ -z "${MACBOX_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
+if [ "$USE_DIST" = 0 ] && [ -z "${MACBOX_HELPER_DXC:-}" ] && [ -f "$DXC_LIB" ]; then
     helper="$ROOT/target/dxc-d3dmetal"
     mkdir -p "$ROOT/target"
     if [ ! -x "$helper" ] || [ tools/macos/dxc-d3dmetal.sh -nt "$helper" ]; then
@@ -53,10 +63,12 @@ fi
 # Default to the native Metal backend and auto-wire its Unix/PE bridge + MSC.
 d MACBOX_GPU metal
 if [ "$MACBOX_GPU" = metal ]; then
-    BRIDGE="$ROOT/target/metal"
+    if [ "$USE_DIST" = 1 ]; then BRIDGE="$DIST/metal"; else BRIDGE="$ROOT/target/metal"; fi
     STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
     UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"
-    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ]; then
+    if [ "$USE_DIST" = 1 ]; then
+        [ -f "$STUB" ] && [ -f "$UNIX_SO" ] || { echo "dist Metal bridge missing in $BRIDGE: rerun tools/macos/dist.sh" >&2; exit 1; }
+    elif [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ]; then
         CC_WIN="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
         sh tools/macos/metal-bridge.sh "$BRIDGE" "$CC_WIN"
     fi
@@ -183,13 +195,18 @@ for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DI
     fi
 done
 
-if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
-    cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
+if [ "$USE_DIST" = 1 ]; then
+    GDK_RUN="$DIST/gdk-run.exe"
 else
-    cargo build --quiet --release -p gdk-run --target "$TARGET"
+    if [ "${MACBOX_DIAGNOSTICS:-0}" = 1 ]; then
+        cargo build --quiet --release -p gdk-run --features diagnostics --target "$TARGET"
+    else
+        cargo build --quiet --release -p gdk-run --target "$TARGET"
+    fi
+    metadata=$(cargo metadata --format-version 1 --no-deps)
+    target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
+    GDK_RUN="$target_dir/$TARGET/release/gdk-run.exe"
 fi
-metadata=$(cargo metadata --format-version 1 --no-deps)
-target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
 
 # Keep the default Wine prefix outside the repository so default %LOCALAPPDATA%
 # cache/data directories always satisfy MacBox's external-data policy.
@@ -238,4 +255,4 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
-exec "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@"
+exec "$WINE" "$GDK_RUN" "$@"

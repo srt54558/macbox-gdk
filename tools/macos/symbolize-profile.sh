@@ -7,13 +7,18 @@
 # symbolizer gives each gdk-run.exe+0x... its function, the function it is inlined into and the
 # source line; the script appends them to every line that holds such an address. Give it the
 # gdk-run.exe of the same build as the run (the run log's commit line names it); the default is
-# this checkout's release build. Title and system addresses are left as they are: the title's
+# this checkout's dist/gdk-run.exe (tools/macos/dist.sh), else its release build. Title and system addresses are left as they are: the title's
 # stay RVAs. LLVM_BIN names LLVM's tools (Homebrew's llvm by default); PROFILE_MODULE another
 # image of ours by its name in the report (a test executable, say).
 set -eu
 (( $# >= 1 )) || { print -u2 "usage: tools/macos/symbolize-profile.sh <report> [<gdk-run.exe>]"; exit 2; }
 report=$1
-exe=${2:-${0:A:h:h:h}/target/x86_64-pc-windows-gnullvm/release/gdk-run.exe}
+root=${0:A:h:h:h}
+exe=${2:-}
+if [[ -z $exe ]]; then
+    exe=${MACBOX_DIST:-$root/dist}/gdk-run.exe
+    [[ -f $exe ]] || exe=$root/target/x86_64-pc-windows-gnullvm/release/gdk-run.exe
+fi
 module=${PROFILE_MODULE:-gdk-run.exe}
 llvm=${LLVM_BIN:-${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}/opt/llvm/bin}
 [[ -x $llvm/llvm-symbolizer && -x $llvm/llvm-readobj ]] || { print -u2 "symbolize-profile.sh: no llvm-symbolizer in $llvm (brew install llvm, or set LLVM_BIN)"; exit 2; }
