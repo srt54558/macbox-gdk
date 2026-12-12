@@ -375,12 +375,13 @@ extern "system" fn hook_stream_band(
 /// executable hash does not match the profile's `blake3`.
 #[cfg(windows)]
 pub fn install(
+    image: &gdk_loader::LoadedImage,
     image_hash_hex: &str,
-    image_base: usize,
-    image_size: usize,
     series_s: bool,
     spawn_threads: bool,
 ) {
+    let image_base = image.base();
+    let image_size = image.info().size_of_image as usize;
     let Some(path_os) = std::env::var_os("MACBOX_TITLE_HOOKS") else {
         return;
     };
@@ -646,6 +647,13 @@ pub fn install(
         }
     }
 
+    // Opt-in and read-only by default: swaps the movie-address slot, and only
+    // substitutes a movie when one is asked for (see `prompts_hook`); the
+    // sites are the profile's `[prompts]` section.
+    if let Some(note) = crate::prompts_hook::install(cfg.prompts.as_ref(), image) {
+        installed.push(note);
+    }
+
     println!(
         "title-hooks    preset={preset_name}, output={:?}, scale={:?}, fps={:?}, tex_drop={tex_drop}, lod={:?}, hooks=[{}]",
         output_res,
@@ -679,6 +687,41 @@ mod tests {
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000);
         assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
         assert!(parse_upscaler_scale("off").is_none());
+    }
+
+    #[test]
+    fn the_profile_carries_the_prompt_sites() {
+        use gdk_core::title_hooks::{EntrySite, PointerSlot};
+
+        let fake_hash = "ab".repeat(32);
+        let doc = format!(
+            r#"
+blake3 = "{fake_hash}"
+
+[prompts]
+movie_slot = {{ rva = 0x200, expect = 0x100 }}
+class_lookup = {{ rva = 0x100, expect = [0x01, 0x02, 0x03, 0x04] }}
+"#
+        );
+        let parsed = TitleHooksFile::parse_toml(&doc).unwrap();
+        let prompts = parsed.prompts.as_ref().unwrap();
+        assert_eq!(
+            prompts.movie_slot,
+            Some(PointerSlot {
+                rva: 0x200,
+                expect: 0x100
+            })
+        );
+        assert_eq!(
+            prompts.class_lookup,
+            Some(EntrySite {
+                rva: 0x100,
+                expect: vec![0x01, 0x02, 0x03, 0x04]
+            })
+        );
+        // A profile without the section keeps working: the prompt hook is off.
+        let bare = TitleHooksFile::parse_toml(&format!("blake3 = \"{fake_hash}\"")).unwrap();
+        assert!(bare.prompts.is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod prompts_hook;
 mod replay;
 mod run;
 mod shader;

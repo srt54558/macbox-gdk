@@ -20,3 +20,163 @@ game_dir = '/path/outside/repo/gdk-title'
 
 # Optional host D3D12 FidelityFX DLL directory (only used with MACBOX_GPU=d3d12).
 # fidelityfx_dir = '/path/outside/repo/fidelityfx'
+
+[prompts]
+# The button-prompt icon labels: an icon number is the <n> of the sheet's
+# Main_Button_<n> class, and its text is what the key cap draws on it. The text
+# is DRAWN by the launcher (a stroke font), so no host font is needed and every
+# cap looks the same. MACBOX_PROMPTS_MOVIE, _MOVIE_LABELS and _CAP_CLAMP still
+# work and win over this section.
+#
+# Signs: U+2190..U+2193 arrows, U+21B5 return, U+23B5 space (a little wider
+# than a letter), U+21E5 tab, U+238B escape, U+E001 mouse left, U+E002 right.
+
+# Point this at the icons sheet extracted from your own data.rpf; without it
+# the title keeps its own art and this section does nothing.
+# movie = '/path/outside/repo/input_icons.gfx'
+clamp = false
+
+[[prompts.icons]]
+icon = 4
+text = "↑"
+
+[[prompts.icons]]
+icon = 5
+text = "↓"
+
+[[prompts.icons]]
+icon = 6
+text = "←"
+
+[[prompts.icons]]
+icon = 7
+text = "→"
+
+[[prompts.icons]]
+icon = 8
+text = "↑"
+
+[[prompts.icons]]
+icon = 9
+text = "→"
+
+[[prompts.icons]]
+icon = 10
+text = "↑"
+
+[[prompts.icons]]
+icon = 11
+text = "→"
+
+[[prompts.icons]]
+icon = 12
+text = "W"
+
+[[prompts.icons]]
+icon = 13
+text = "S"
+
+[[prompts.icons]]
+icon = 14
+text = "A"
+
+[[prompts.icons]]
+icon = 15
+text = "D"
+
+[[prompts.icons]]
+icon = 16
+text = "Ctrl"
+
+[[prompts.icons]]
+icon = 17
+text = "W"
+
+[[prompts.icons]]
+icon = 18
+text = "W"
+
+[[prompts.icons]]
+icon = 19
+text = "A"
+
+[[prompts.icons]]
+icon = 20
+text = "W"
+
+[[prompts.icons]]
+icon = 21
+text = "I"
+
+[[prompts.icons]]
+icon = 22
+text = "K"
+
+[[prompts.icons]]
+icon = 23
+text = "J"
+
+[[prompts.icons]]
+icon = 24
+text = "L"
+
+[[prompts.icons]]
+icon = 25
+text = "Z"
+
+[[prompts.icons]]
+icon = 26
+text = "I"
+
+[[prompts.icons]]
+icon = 27
+text = "I"
+
+[[prompts.icons]]
+icon = 28
+text = "J"
+
+[[prompts.icons]]
+icon = 29
+text = "I"
+
+[[prompts.icons]]
+icon = 30
+text = "↵"
+
+[[prompts.icons]]
+icon = 31
+text = "R"
+
+[[prompts.icons]]
+icon = 32
+text = "⎵"
+
+[[prompts.icons]]
+icon = 33
+text = "F"
+
+[[prompts.icons]]
+icon = 34
+text = "TAB"
+
+[[prompts.icons]]
+icon = 35
+text = ""
+
+[[prompts.icons]]
+icon = 36
+text = "Q"
+
+[[prompts.icons]]
+icon = 37
+text = ""
+
+[[prompts.icons]]
+icon = 38
+text = "ESC"
+
+[[prompts.icons]]
+icon = 39
+text = "V"
+

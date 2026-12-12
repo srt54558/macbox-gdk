@@ -49,6 +49,37 @@ pub struct PresetConfig {
     pub fields: Vec<FieldPatch>,
 }
 
+/// An 8-byte pointer slot in a non-executable section of the image holding
+/// the address of `expect`, an RVA of code: the pointer the UI runtime calls
+/// to learn where a movie lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PointerSlot {
+    pub rva: usize,
+    pub expect: usize,
+}
+
+/// A code entry identified by its first bytes, checked before anything is
+/// read through or placed at it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EntrySite {
+    pub rva: usize,
+    pub expect: Vec<u8>,
+}
+
+/// The button-prompt icon hook's sites (`[prompts]`), empty when the profile
+/// does not know the build's prompts.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptsConfig {
+    /// The pointer slot the UI runtime takes every movie's address from:
+    /// swapped for ours, which answers as the title would (opt-in only).
+    #[serde(default)]
+    pub movie_slot: Option<PointerSlot>,
+    /// The UI runtime's class lookup: verified here, and where the icon
+    /// redraw will place its detour later.
+    #[serde(default)]
+    pub class_lookup: Option<EntrySite>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct TitleHooksFile {
     pub blake3: String,
@@ -82,6 +113,9 @@ pub struct TitleHooksFile {
     pub settings_needs_update: Option<HookSite>,
     #[serde(default)]
     pub stream_band: Option<HookSite>,
+    /// Button-prompt icon sites; read by `MACBOX_PROMPTS_HOOK` only.
+    #[serde(default)]
+    pub prompts: Option<PromptsConfig>,
     #[serde(default)]
     pub presets: BTreeMap<String, PresetConfig>,
 }
