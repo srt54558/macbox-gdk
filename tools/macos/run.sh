@@ -12,6 +12,8 @@
 # POSIX paths (/...) in arguments (before `--`) and MACBOX_* path variables
 # are converted to Wine Z:\... paths automatically.
 # MACBOX_DIAGNOSTICS=1 builds with the diagnostics Cargo feature.
+# Like every variable set here, MACBOX_MUTE=1 (silence the title's audio,
+# for automated runs) reaches gdk-run.exe through Wine's environment.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -56,7 +58,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     BRIDGE="$ROOT/target/metal"
     STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
     UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"
-    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ]; then
+    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-barrier-batch.sh -nt "$UNIX_SO" ]; then
         CC_WIN="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
         sh tools/macos/metal-bridge.sh "$BRIDGE" "$CC_WIN"
     fi
@@ -72,7 +74,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     # leaving shaders with stale/black textures and repeating frames.
     d MACBOX_UNIX_WATCH 0
     d MACBOX_METAL_RETINA 0
-    d MACBOX_METAL_RT_COMPRESS 1
+    d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
@@ -84,7 +86,6 @@ fi
 # RT hardware made an intro scene's compute ~3.4x slower (83 ms vs 24 ms a
 # frame; 47 ms GPU with HW_RT_ALL=0 vs 40 ms off), where M4 measured a small gain.
 HOST_RAM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
-CPU_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")"
 if [ "$MACBOX_GPU" = metal ] && [ "${HOST_RAM_BYTES:-0}" -gt 0 ] 2>/dev/null; then
     if [ "$HOST_RAM_BYTES" -le 19327352832 ]; then
         d MACBOX_METAL_MAX_TEX_DIM 128
@@ -142,6 +143,7 @@ d MACBOX_HALVES_WALK 1
 d MACBOX_HALVES_LDS_ROUNDS 1
 d MACBOX_HALVES_WHOLE_WAVE 1
 d MACBOX_HALVES_GROUP_SKIP 1
+d MACBOX_HALVES_COALESCE 1
 d MACBOX_HALVES_FAST_FIRST 1
 d MACBOX_UAV_SIZE_LEVEL0 1
 d MACBOX_CODE_TABLE_LOADS 1
@@ -157,7 +159,10 @@ d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
 d MACBOX_METAL_FAST_IR nobounds
-d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 1
+# 3: fence-split direct indirect compute only after a buffer-affecting K_BARRIER
+# following a compute write (synchronizes GPU indirect argument buffer reads
+# without the per-pipeline-switch fence overhead of =2).
+d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
 d MACBOX_NULL_PAGE 1
 d MACBOX_PLACED_TWIN 1
 d MACBOX_VIEW_INLINE all
@@ -176,7 +181,7 @@ d MIMALLOC_ARENA_EAGER_COMMIT 0
 d MACBOX_MLOCK_XMEM 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS MACBOX_KEYS_FILE; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"
@@ -200,6 +205,11 @@ d WINEMSYNC 1
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export ROSETTA_ADVERTISE_AVX=1
 
+# Old GPU-archiver scratch is reclaimed by default. Age-based pruning of
+# shared Metal cache variants is opt-in and should only be requested while
+# other users are stopped; the newest variant is always preserved.
+sh tools/macos/prune-cache.sh
+
 # Convert leading POSIX path arguments (before `--`) to Wine Z:\... paths.
 pass_raw=0
 count=$#
@@ -218,4 +228,45 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
-exec "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@"
+# Wine keeps its server and the prefix's service processes (winedevice.exe)
+# running after the title has ended. Shut this prefix down when gdk-run
+# exits, also on Ctrl-C, SIGTERM or SIGHUP, unless another run of this
+# script still uses the prefix. Only this Wine's server for this prefix is
+# asked to stop, so other prefixes and Wine installs keep running.
+WINESERVER="$(dirname "$WINE")/wineserver"
+SESSIONS="$WINEPREFIX/.macbox-sessions"
+mkdir -p "$SESSIONS"
+: > "$SESSIONS/$$"
+end_prefix() {
+    trap - EXIT INT TERM HUP
+    rm -f "$SESSIONS/$$"
+    for session in "$SESSIONS"/*; do
+        [ -e "$session" ] || continue
+        # A run that is still going keeps the prefix up; a crashed one's
+        # file is stale.
+        kill -0 "${session##*/}" 2> /dev/null && return 0
+        rm -f "$session"
+    done
+    [ -x "$WINESERVER" ] || return 0
+    "$WINESERVER" -k 2> /dev/null || true
+    # Wait up to 10 s for the server to be gone.
+    "$WINESERVER" -w 2> /dev/null &
+    waiter=$!
+    tries=0
+    while kill -0 "$waiter" 2> /dev/null && [ "$tries" -lt 100 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+    kill "$waiter" 2> /dev/null || true
+}
+trap end_prefix EXIT
+trap 'end_prefix; exit 129' HUP
+trap 'end_prefix; exit 130' INT
+trap 'end_prefix; exit 143' TERM
+
+# In the background so a signal reaches the traps while gdk-run runs; the
+# terminal stays its input.
+"$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
+status=0
+wait $! || status=$?
+exit "$status"

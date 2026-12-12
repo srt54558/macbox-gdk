@@ -73,6 +73,85 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// GPU compute-shader detile from wrapped title memory (or a 64 KiB page
+    /// address table for multi-wrap textures) into private linear scratch,
+    /// followed by a blit copy into a destination texture subresource.
+    DetileUpload = 32,
+    /// GPU refresh of a shadowed typed-buffer SRV (`RGB32` widened 12->16B or unaligned copy).
+    ShadowSync = 33,
+    /// `MACBOX_DRAIN_BEFORE`: commit the current command buffer with GPU-side
+    /// ordering and continue in a fresh command buffer (operand: 1 = also wait
+    /// on CPU, 0 = cut only).
+    Drain = 34,
+}
+
+/// Parameters for [`Stream::detile_upload`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DetileUploadArgs {
+    /// Wrapped zero-copy title memory `MTLBuffer` handle (or page-table buffer when `paged`).
+    pub(crate) src_buf: Handle,
+    /// Byte offset inside `src_buf` (16-byte aligned).
+    pub(crate) src_offset: u64,
+    /// Title virtual address of `src_buf + src_offset` (0 skips fixup recording).
+    pub(crate) src_va: u64,
+    /// Byte span read from `src_va` by the GPU detile pass.
+    pub(crate) src_len: u64,
+    /// Destination `MTLTexture` handle.
+    pub(crate) dst_tex: Handle,
+    /// `0` = Standard (`_S`), `1` = Display (`_D`).
+    pub(crate) kind: u32,
+    /// `log2(element_bytes)` (`0..=4`).
+    pub(crate) elog2: u32,
+    /// `log2(block_bytes)` (`8`, `12`, or `16`).
+    pub(crate) blog2: u32,
+    /// `log2(block_width)` in elements.
+    pub(crate) bw_log2: u32,
+    /// `log2(block_height)` in elements.
+    pub(crate) bh_log2: u32,
+    /// `true` when the mip lives inside the mip-tail block.
+    pub(crate) in_tail: bool,
+    /// Destination mip level (`mip - base_mip`).
+    pub(crate) level: u32,
+    /// Destination array slice.
+    pub(crate) slice: u32,
+    /// Padded blocks per block-row (`m.pitch / bw`, or `0` in tail).
+    pub(crate) pitch_blocks: u32,
+    /// Mip-tail X/Y origin in elements (`0` outside the tail).
+    pub(crate) tail_x: u32,
+    pub(crate) tail_y: u32,
+    /// Width/height to detile in elements (BC blocks for compressed formats).
+    pub(crate) elem_w: u32,
+    pub(crate) elem_h: u32,
+    /// Starting element row (`0` for a full subresource, `rows.start` for a band).
+    pub(crate) row_start: u32,
+    /// Linear scratch row pitch in bytes (16-byte aligned).
+    pub(crate) dst_row_bytes: u64,
+    /// Destination texel origin `[x, y]`.
+    pub(crate) origin: [u32; 2],
+    /// Destination texel extent `[w, h]`.
+    pub(crate) size: [u32; 2],
+    /// When `true`, `src_buf + src_offset` holds a `u64` table of 64 KiB page
+    /// GPU base addresses covering the tiled subresource instead of raw bytes.
+    pub(crate) paged: bool,
+    /// Byte offset (`start_va & 0xFFFF`) within the first 64 KiB page when `paged` is true.
+    pub(crate) page_off: u16,
+}
+
+impl DetileUploadArgs {
+    /// Packs `kind`, `elog2`, `blog2`, `bw_log2`, `bh_log2`, `in_tail`, `paged`,
+    /// `level`, `slice`, and `page_off` into operand word 3 of `K_DETILE_UPLOAD`.
+    pub(crate) fn packed_meta(&self) -> u64 {
+        u64::from(self.kind & 1)
+            | (u64::from(self.elog2 & 7) << 1)
+            | (u64::from(self.blog2 & 31) << 4)
+            | (u64::from(self.bw_log2 & 15) << 9)
+            | (u64::from(self.bh_log2 & 15) << 13)
+            | (u64::from(self.in_tail) << 17)
+            | (u64::from(self.paged) << 18)
+            | (u64::from(self.level & 0xff) << 24)
+            | (u64::from(self.slice & 0xffff) << 32)
+            | (u64::from(self.page_off) << 48)
+    }
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -242,6 +321,12 @@ impl Stream {
     /// to overlap the next pass's Vertex/Mesh tiling with the prior pass's Fragment
     /// stage (`waitForFence:beforeStages:MTLRenderStageFragment`).
     pub(crate) const BARRIER_RENDER_FRAG_ONLY_BIT: u64 = 1u64 << 37;
+    /// Header flag on `Kind::Barrier`: a buffer-scoped barrier whose resource
+    /// overlaps a live typed-buffer (`MTLTextureTypeTextureBuffer`) view.
+    /// Synchronizes buffer cache immediately, flushes texture cache immediately
+    /// only if a typed-buffer UAV wrote in the encoder, and defers texture-cache
+    /// read invalidation until a typed-buffer reader runs.
+    pub(crate) const BARRIER_TYPED_TEX_BIT: u64 = 1u64 << 38;
     #[cfg(test)]
     pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
@@ -294,6 +379,10 @@ impl Stream {
     pub(crate) const DISPATCH_WRITE_BUF_BIT: u64 = 1u64 << 33;
     pub(crate) const DISPATCH_WRITE_TEX_BIT: u64 = 1u64 << 34;
     pub(crate) const DISPATCH_HAS_WRITE_MASK_BIT: u64 = 1u64 << 35;
+    /// Compute pipeline may read a typed buffer (`MTLTextureTypeTextureBuffer`).
+    pub(crate) const DISPATCH_READ_TYPED_BIT: u64 = 1u64 << 36;
+    /// Compute pipeline may write a typed buffer UAV (`MTLTextureTypeTextureBuffer`).
+    pub(crate) const DISPATCH_WRITE_TYPED_BIT: u64 = 1u64 << 37;
 
     /// A compute dispatch of `pipeline` (its thread-group size `threads`)
     /// with the heaps bound at buffers 0 and 1 and `arguments` at 2.
@@ -372,7 +461,12 @@ impl Stream {
             let old_scope = old & scope_mask;
             let new_scope = flags & scope_mask;
             let scope = if old_scope == new_scope { old_scope } else { 0 };
-            *last = Self::BARRIER_WORD | no_ind | no_comp | rend_hints | scope;
+            let typed = if scope == Self::BARRIER_SCOPE_BUF_ONLY_BIT {
+                (old | flags) & Self::BARRIER_TYPED_TEX_BIT
+            } else {
+                0
+            };
+            *last = Self::BARRIER_WORD | no_ind | no_comp | rend_hints | scope | typed;
         }
     }
 
@@ -586,6 +680,12 @@ impl Stream {
     /// falling back to a color copy when frame interpolation is unavailable.
     #[cfg(test)]
     pub(crate) fn metalfx_interpolate(&mut self, desc: &MetalfxInterpolate) {
+        self.metalfx_interpolate_with_status(desc, 0);
+    }
+
+    /// Writes 1 for interpolation, 0 for a copy, or 2 for an invalid fallback.
+    #[cfg(test)]
+    pub(crate) fn metalfx_interpolate_with_status(&mut self, desc: &MetalfxInterpolate, status: Handle) {
         let flags = u64::from(desc.reset_history)
             | (u64::from(desc.depth_reversed) << 1)
             | (u64::from(desc.ui_composited) << 2);
@@ -604,9 +704,72 @@ impl Stream {
                 pair(desc.delta_time, desc.near_plane),
                 pair(desc.far_plane, desc.fov_deg),
                 u64::from(desc.aspect_ratio.to_bits()),
-                0,
+                status,
             ],
         );
+    }
+
+    /// GPU compute-shader detile from wrapped title memory (or a 64 KiB page
+    /// address table when `args.paged`) into GPU-private scratch, followed by
+    /// a blit copy into `args.dst_tex`.
+    pub(crate) fn detile_upload(&mut self, args: &DetileUploadArgs) {
+        let packed_tail = u64::from(args.tail_x) | (u64::from(args.tail_y) << 32);
+        let packed_elem = u64::from(args.elem_w) | (u64::from(args.elem_h) << 32);
+        self.push(
+            Kind::DetileUpload,
+            &[
+                args.src_buf,
+                args.src_offset,
+                args.dst_tex,
+                args.packed_meta(),
+                u64::from(args.pitch_blocks),
+                packed_tail,
+                packed_elem,
+                u64::from(args.row_start),
+                args.dst_row_bytes,
+                u64::from(args.origin[0]),
+                u64::from(args.origin[1]),
+                u64::from(args.size[0]),
+                u64::from(args.size[1]),
+            ],
+        );
+        if args.src_va != 0 && args.src_len != 0 {
+            self.fix_place(0, 1, args.src_va, args.src_len);
+        }
+    }
+
+    /// Refreshes a shadowed typed-buffer SRV (`dst_buf + dst_offset`) on the GPU
+    /// directly from wrapped title memory `src` (`[src_va, src_va + src_len)`).
+    /// When `widen_w` is `Some(w)`, widens `count` 12-byte `RGB32` elements to
+    /// 16-byte `RGBA32` with `.w = w`; otherwise copies `count` bytes 1:1.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shadow_sync(
+        &mut self,
+        src: (Handle, u64),
+        src_va: u64,
+        src_len: u64,
+        dst_buf: Handle,
+        dst_offset: u64,
+        count: u64,
+        widen_w: Option<u32>,
+    ) {
+        if src.0 == 0 || dst_buf == 0 || count == 0 {
+            return;
+        }
+        let packed = match widen_w {
+            Some(w) => 1u64 | (u64::from(w) << 32),
+            None => 0u64,
+        };
+        self.push(Kind::ShadowSync, &[src.0, src.1, dst_buf, dst_offset, count, packed]);
+        if src_va != 0 && src_len != 0 {
+            self.fix_place(0, 1, src_va, src_len);
+        }
+    }
+
+    /// Commits the current command buffer with GPU-side ordering before what
+    /// follows (`MACBOX_DRAIN_BEFORE`). When `wait` is true, also waits on CPU.
+    pub(crate) fn drain(&mut self, wait: bool) {
+        self.push(Kind::Drain, &[u64::from(wait)]);
     }
 
     /// Begins a render pass on up to 8 colour targets (their clear colours
@@ -813,7 +976,8 @@ impl Stream {
 
     /// Schedules GPU-side rectangle-list vertex expansion before the open pass
     /// for the immediately following indirect draw (indexed or non-indexed), and
-    /// binds the expanded vertex buffer at `slot` during the pass.
+    /// binds the expanded vertex buffer at `slot` during the pass. Each of its
+    /// `records` expands into its own run of `max_rects` rectangles.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn expand_rects_indirect(
         &mut self,
@@ -823,6 +987,7 @@ impl Stream {
         stride: u32,
         src_verts: u32,
         max_rects: u32,
+        records: u32,
         index: Option<(Handle, u64, bool)>,
         elems: &[u64],
     ) {
@@ -836,7 +1001,7 @@ impl Stream {
         words[1] = src_buf;
         words[2] = src_off;
         words[3] = u64::from(stride) | (u64::from(src_verts) << 32);
-        words[4] = u64::from(max_rects);
+        words[4] = u64::from(max_rects) | (u64::from(records.max(1)) << 32);
         words[5] = n as u64;
         words[6] = idx_buf;
         words[7] = idx_off;
@@ -1136,6 +1301,17 @@ mod tests {
         s.barrier_scoped(Stream::BARRIER_NO_RENDER_BIT);
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | Stream::BARRIER_RENDER_FRAG_ONLY_BIT));
         s.barrier_scoped(0);
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
+        // Coalescing buffer-only barriers preserves BARRIER_TYPED_TEX_BIT, while
+        // widening to full scope drops it (since full scope already covers textures).
+        s.fill(7, 0, 16, 0);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+        s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT);
+        assert_eq!(
+            s.words().last().copied(),
+            Some(Stream::BARRIER_WORD | Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT)
+        );
+        s.barrier_scoped(Stream::BARRIER_SCOPE_TEX_ONLY_BIT);
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD));
     }
 

@@ -11,6 +11,8 @@ publish.workspace = true
 gdk-core.workspace = true
 gdk-pe.workspace = true
 gdk-loader.workspace = true
+# Validating the movie a dump found before it is written (the GFx reader).
+gdk-formats.workspace = true
 gdk-hle.workspace = true
 gdk-gpu.workspace = true
 gdk-shader = { workspace = true, features = ["host"] }

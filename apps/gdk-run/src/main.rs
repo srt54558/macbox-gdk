@@ -5,10 +5,13 @@
 
 mod census;
 mod inspect;
+mod prompts_hook;
 mod replay;
 mod run;
 mod shader;
 mod title_hooks;
+// macOS port: read-only UI-state probes, off unless a switch asks (increment 3a).
+mod ui_state;
 #[cfg(windows)]
 mod translate;
 
@@ -25,8 +28,16 @@ use clap::{Parser, Subcommand, ValueEnum};
     about = "General-purpose Xbox Series X|S (GDK) compatibility runtime"
 )]
 struct Cli {
+    /// Add the config keys this build knows and the file is missing, as
+    /// comments, keeping every value already there.
+    #[arg(long)]
+    write_config: bool,
+    /// Print the config keys this build knows and the file is missing, then
+    /// exit.
+    #[arg(long, conflicts_with = "write_config")]
+    check_config: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -158,7 +169,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
-    match cli.command {
+    // The two config switches act on the user's file and need no command.
+    if cli.write_config || cli.check_config {
+        return edit_config(cli.write_config);
+    }
+    let Some(command) = cli.command else {
+        anyhow::bail!("a command is required (try `gdk-run --help`)");
+    };
+    match command {
         Command::Inspect {
             file,
             imports,
@@ -271,6 +289,36 @@ fn gpu_check() -> Result<()> {
     )
 }
 
+/// `--check-config` and `--write-config`: the keys a newer build would add to
+/// the user's file, and the same keys appended as comments. Both work on
+/// `MACBOX_CONFIG` when it is set, else on the user's own file.
+fn edit_config(write: bool) -> Result<()> {
+    let path = config_path()?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    println!("config file: {}", path.display());
+    if !write {
+        println!(
+            "new keys available: [{}]",
+            gdk_core::config::missing_keys(&text).join(", ")
+        );
+        return Ok(());
+    }
+    let added = gdk_core::config::write_config(&path)?;
+    if added.is_empty() {
+        println!("no new keys");
+    }
+    Ok(())
+}
+
+/// The file the config switches work on: `MACBOX_CONFIG` when it is set, else
+/// the user's own file, the one a first run writes.
+fn config_path() -> Result<PathBuf> {
+    match std::env::var_os("MACBOX_CONFIG").filter(|value| !value.is_empty()) {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => gdk_core::config::user_config_path(),
+    }
+}
+
 fn show_config() -> Result<()> {
     let cfg = gdk_core::Config::load()?;
     let status = |p: &Option<PathBuf>| match p {
@@ -342,9 +390,29 @@ mod tests {
         use super::{Cli, Command, Console};
 
         let default = Cli::try_parse_from(["gdk-run", "run", "probe.exe"]).unwrap();
-        assert!(matches!(default.command, Command::Run { console: Console::SeriesS, .. }));
-        let explicit = Cli::try_parse_from(["gdk-run", "run", "probe.exe", "--console", "series-x"]).unwrap();
-        assert!(matches!(explicit.command, Command::Run { console: Console::SeriesX, .. }));
+        assert!(matches!(
+            default.command,
+            Some(Command::Run {
+                console: Console::SeriesS,
+                ..
+            })
+        ));
+        let explicit =
+            Cli::try_parse_from(["gdk-run", "run", "probe.exe", "--console", "series-x"])
+                .unwrap();
+        assert!(matches!(
+            explicit.command,
+            Some(Command::Run {
+                console: Console::SeriesX,
+                ..
+            })
+        ));
+        // The config switches stand alone, and cannot be asked for together.
+        let check = Cli::try_parse_from(["gdk-run", "--check-config"]).unwrap();
+        assert!(check.check_config && check.command.is_none());
+        let write = Cli::try_parse_from(["gdk-run", "--write-config"]).unwrap();
+        assert!(write.write_config && !write.check_config);
+        assert!(Cli::try_parse_from(["gdk-run", "--check-config", "--write-config"]).is_err());
     }
 
     fn outside() -> PathBuf {

@@ -65,13 +65,19 @@ pub fn run(
         let low_guards = match std::env::var("MACBOX_LOW_GUARDS").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            _ => !gdk_gpu::rosetta(),
+            _ => !gdk_gpu::wine_darwin(),
         };
         if low_guards {
             gdk_hle::modules::xmem::low_guards::install();
         }
     }
     let cfg = gdk_core::Config::load()?;
+    // The key bindings and the button-prompt labels the file names, installed
+    // once, before any title code runs: `[input.map]` becomes the stand-in
+    // pad's base table, and `[prompts]` the hook's labels, movie and clamp.
+    // The environment variables still win, value by value.
+    gdk_hle::modules::gameinput::input_actions::use_config(&cfg.input);
+    crate::prompts_hook::use_config(&cfg.prompts);
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     gdk_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
@@ -80,6 +86,9 @@ pub fn run(
     let hash = prepared.original_hash.to_hex();
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     println!("build          {hash}");
+    if gdk_gpu::native_arm64_wine() {
+        println!("wine host      native arm64");
+    }
     // Rosetta cannot resume masked vector stores when they fault partway.
     let masked = gdk_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", gdk_loader::masked::summary(&masked));
@@ -290,9 +299,8 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_hooks, policy)?);
     crate::title_hooks::install(
+        &image,
         &hash,
-        image.base(),
-        image.info().size_of_image as usize,
         matches!(console, Console::SeriesS),
         execute,
     );
@@ -305,6 +313,8 @@ pub fn run(
     install_console_ctrl_shutdown();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     gdk_hle::runtime::use_console_timers();
+    // Before the title runs: `MACBOX_MUTE=1` silences its audio output.
+    gdk_hle::modules::audio::mute::start();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -329,6 +339,9 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let joined = main.join();
+    // The title has left its main thread: put its own movie-address builder
+    // back in the slot (a no-op unless the opt-in prompts hook was installed).
+    crate::prompts_hook::restore();
     gdk_gpu::shutdown();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");

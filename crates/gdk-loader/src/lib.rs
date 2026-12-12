@@ -32,6 +32,7 @@ mod patch;
 pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
+pub mod slot;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
@@ -57,7 +58,7 @@ pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, on_fatal_exit,
-    report_crashes, report_unhandled,
+    read_guarded, report_crashes, report_unhandled, write_guarded,
 };
 #[cfg(windows)]
 pub use patch::patch_code;
