@@ -25,6 +25,8 @@ pub struct Config {
     /// The user's copy of AMD FidelityFX for PC (the folder with its
     /// upscaler DLL), which replaces a title's console build.
     pub fidelityfx_dir: Option<PathBuf>,
+    /// The button-prompt icon labels (`[prompts]`); empty keeps today's look.
+    pub prompts: PromptsConfig,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -34,6 +36,10 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    /// `[prompts]`: the button-prompt icon labels, empty when the file names
+    /// none.
+    #[serde(default)]
+    prompts: PromptsConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -70,11 +76,17 @@ impl Config {
             Some((path, text)) => {
                 let parsed: FileConfig =
                     toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+                // Checked here, once: a movie path outside the source tree, like
+                // every other path this file names.
+                parsed.prompts.validate(&path)?;
                 (Some(path), parsed)
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        let mut config = Self::resolve(parsed.paths, source, |k| std::env::var_os(k))?;
+        // Not an environment value: the section itself is the only source.
+        config.prompts = parsed.prompts;
+        Ok(config)
     }
 
     fn resolve(
@@ -101,6 +113,8 @@ impl Config {
             data_dir,
             test_titles,
             fidelityfx_dir: env_path("MACBOX_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            // Attached by `load` once the file has been checked.
+            prompts: PromptsConfig::default(),
             source,
         })
     }
@@ -113,6 +127,100 @@ impl Config {
     /// Returns `<data>/<sub>`, creating it, after checking the asset policy.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
+    }
+}
+
+/// One icon's key label (`[[prompts.icons]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptIcon {
+    /// The icon's number: the `<n>` of the sheet's `Main_Button_<n>` class.
+    pub icon: u32,
+    /// What the key cap draws on it (`Enter`, `W`, ...).
+    pub text: String,
+}
+
+/// The button-prompt icon labels (`[prompts]`): the launcher ships a default
+/// table (see [`PromptsConfig::default_icons`]) and a config replaces it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptsConfig {
+    /// Our own movie for the title's icon sheet, outside the repository.
+    #[serde(default)]
+    pub movie: Option<PathBuf>,
+    /// Squeeze a key cap wider than its icon back into the icon's box.
+    #[serde(default)]
+    pub clamp: bool,
+    /// One label per icon.
+    #[serde(default)]
+    pub icons: Vec<PromptIcon>,
+}
+
+impl PromptsConfig {
+    /// The labels the launcher ships with: the same table the generated config
+    /// carries, so a run with no file at all still draws the keys the way the
+    /// template says. Signs are the drawn ones the stroke font covers.
+    #[must_use]
+    pub fn default_icons() -> Vec<PromptIcon> {
+        [
+            (4, "\u{2191}"),
+            (5, "\u{2193}"),
+            (6, "\u{2190}"),
+            (7, "\u{2192}"),
+            (8, "\u{2191}"),
+            (9, "\u{2192}"),
+            (10, "\u{2191}"),
+            (11, "\u{2192}"),
+            (12, "W"),
+            (13, "S"),
+            (14, "A"),
+            (15, "D"),
+            (16, "Ctrl"),
+            (17, "W"),
+            (18, "W"),
+            (19, "A"),
+            (20, "W"),
+            (21, "I"),
+            (22, "K"),
+            (23, "J"),
+            (24, "L"),
+            (25, "Z"),
+            (26, "I"),
+            (27, "I"),
+            (28, "J"),
+            (29, "I"),
+            (30, "\u{21b5}"),
+            (31, "R"),
+            (32, "\u{23b5}"),
+            (33, "F"),
+            (34, "TAB"),
+            (35, "\u{e002}"),
+            (36, "Q"),
+            (37, "\u{e001}"),
+            (38, "ESC"),
+            (39, "V"),
+        ]
+        .into_iter()
+        .map(|(icon, text)| PromptIcon {
+            icon,
+            text: text.to_string(),
+        })
+        .collect()
+    }
+
+    /// Checks what can be checked without a title: the movie is a path like
+    /// every other one, so it must stay outside the source tree.
+    pub fn validate(&self, file: &Path) -> Result<()> {
+        if let Some(movie) = &self.movie {
+            ensure_outside_repo(movie).with_context(|| {
+                format!(
+                    "{}: [prompts] movie = {}",
+                    file.display(),
+                    movie.display()
+                )
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -209,6 +317,39 @@ mod tests {
         let text = include_str!("../../../macbox.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
+        // The template ships the labels the launcher's table names, so a user
+        // who copies it gets the keys drawn rather than nothing.
+        assert!(parsed.prompts.movie.is_none());
+        assert!(!parsed.prompts.clamp);
+        assert_eq!(parsed.prompts.icons, PromptsConfig::default_icons());
+    }
+
+    #[test]
+    fn a_prompts_section_replaces_the_labels() {
+        let text = r#"
+[paths]
+game_dir = '/outside/repo/title'
+
+[prompts]
+movie = '/outside/repo/input_icons.gfx'
+clamp = true
+
+[[prompts.icons]]
+icon = 30
+text = "Enter"
+"#;
+        let parsed: FileConfig = toml::from_str(text).unwrap();
+        assert_eq!(
+            parsed.prompts.movie.as_deref(),
+            Some(Path::new("/outside/repo/input_icons.gfx"))
+        );
+        assert!(parsed.prompts.clamp);
+        assert_eq!(parsed.prompts.icons.len(), 1);
+        assert_eq!(parsed.prompts.icons[0].icon, 30);
+        assert_eq!(parsed.prompts.icons[0].text, "Enter");
+        // A file without the section keeps the look the title shipped with.
+        let bare: FileConfig = toml::from_str("[paths]\n").unwrap();
+        assert!(bare.prompts.icons.is_empty());
     }
 
     #[test]
