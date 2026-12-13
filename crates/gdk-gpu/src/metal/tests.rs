@@ -4897,6 +4897,45 @@ fn shutdown_drains_and_ends_residency_idempotently() {
     );
 }
 
+/// Live Metal teardown test: a child process commits a run of command
+/// buffers and shuts down at once, without waiting for any of them. The
+/// teardown must wait for every committed command buffer (not only for the
+/// serials) before it reports a clean drain and ends residency.
+#[test]
+fn shutdown_waits_for_command_buffers_in_flight() {
+    const NAME: &str = "shutdown_waits_for_command_buffers_in_flight";
+    const CHILD: &str = "MACBOX_TEST_SHUTDOWN_INFLIGHT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let m = metal().expect("child must have Metal bridge");
+        let buf = m.new_buffer(1 << 20).expect("new_buffer");
+        for i in 0..64u8 {
+            let mut s = Stream::default();
+            s.fill(buf.handle, 0, 1 << 20, i);
+            m.submit(&mut s).expect("submit");
+        }
+        let first = m.shutdown_for_test();
+        assert_eq!(first.drained, 1, "expected clean drain: {first:?}");
+        assert_eq!(first.residency_ended, 1, "expected residency teardown: {first:?}");
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "child shutdown test failed:\n{text}"
+    );
+}
+
 /// Verifies `Options::halves_group_skip` produces bit-for-bit identical output
 /// to flattened `Options::halves_walk` on real Metal hardware across all four
 /// threadgroup active-lane patterns (all active, upper-half active, wave-1

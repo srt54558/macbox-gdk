@@ -179,6 +179,149 @@ static int bump_shared_event(id<MTLSharedEvent> ev, u64 target)
     os_unfair_lock_unlock(&shared_event_lock);
     return bumped;
 }
+// Every command buffer the bridge commits is counted until its completion
+// handler has run. The serial events cover only the last command buffer of
+// a submit: the cuts of a submit that stopped half way (`gpu_dead()`), the
+// present and the MetalFX command buffers signal no serial, so a teardown
+// that judged "drained" by the serials alone could end residency, free the
+// heaps and let the process exit under queued work. A process that exits
+// like that can stay behind as an unkillable zombie, its submission thread
+// asleep in the kernel on a full work queue, with the GPU held busy until a
+// reboot. `cbt_wait_idle` is the teardown's test; the table also feeds a
+// watchdog that names a command buffer the GPU does not finish.
+//   MACBOX_METAL_EXIT_DRAIN_MS=<ms>      how long an exit waits for them (5000)
+//   MACBOX_METAL_CB_WATCHDOG_S=<s>       report one older than this (10, 0: off)
+//   MACBOX_METAL_CB_WATCHDOG_ABORT=1     then stop submitting, drain and exit
+#define CBT_SLOTS 1024
+struct cbt_slot { _Atomic u64 since_ns; const char *_Atomic label; _Atomic u64 serial; };
+static struct cbt_slot cbt_table[CBT_SLOTS];
+static _Atomic long cbt_inflight;
+static _Atomic u64 cbt_committed;
+static _Atomic unsigned cbt_next;
+static _Atomic int cbt_watch_started;
+static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
+static inline u64 cbt_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static long cbt_env_long(const char *name, long dflt)
+{
+    const char *v = getenv(name);
+    if (!v || !v[0]) return dflt;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    return (end && end != v && n >= 0) ? n : dflt;
+}
+// The oldest command buffer in flight: its age in ns (0: none), label and serial.
+static u64 cbt_oldest(const char **label, u64 *serial)
+{
+    u64 now = cbt_now_ns(), best = 0;
+    for (int i = 0; i < CBT_SLOTS; i++) {
+        u64 t = atomic_load_explicit(&cbt_table[i].since_ns, memory_order_acquire);
+        if (!t || t > now) continue;
+        if (now - t > best) {
+            best = now - t;
+            if (label) *label = atomic_load_explicit(&cbt_table[i].label, memory_order_relaxed);
+            if (serial) *serial = atomic_load_explicit(&cbt_table[i].serial, memory_order_relaxed);
+        }
+    }
+    return best;
+}
+static void *cbt_watch_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("macbox metal cb watchdog");
+    u64 limit_ns = (u64)cbt_env_long("MACBOX_METAL_CB_WATCHDOG_S", 10) * 1000000000ull;
+    int abort_on = cbt_env_long("MACBOX_METAL_CB_WATCHDOG_ABORT", 0) == 1;
+    u64 next_report_ns = limit_ns;
+    int said = 0;
+    for (;;) {
+        usleep(500000);
+        const char *label = NULL;
+        u64 serial = 0;
+        u64 age = cbt_oldest(&label, &serial);
+        if (age < limit_ns) {
+            if (said) {
+                fprintf(stderr, "macbox_metal: gpu watchdog: the GPU finished the late command buffer; %ld in flight\n",
+                        atomic_load(&cbt_inflight));
+                fflush(stderr);
+            }
+            said = 0;
+            next_report_ns = limit_ns;
+            continue;
+        }
+        if (age < next_report_ns) continue;
+        next_report_ns = age + (said < 6 ? 10000000000ull : 60000000000ull);
+        said++;
+        fprintf(stderr, "macbox_metal: gpu watchdog: command buffer \"%s\" (serial %llu) has been on the GPU for %.1f s; "
+                "%ld in flight, %llu committed so far. The GPU is not finishing this work%s\n",
+                label ? label : "?", (unsigned long long)serial, age * 1e-9, atomic_load(&cbt_inflight),
+                (unsigned long long)atomic_load(&cbt_committed),
+                abort_on ? "; stopping submissions and exiting once it drains" : " (MACBOX_METAL_CB_WATCHDOG_ABORT=1 exits here)");
+        fflush(stderr);
+        if (abort_on && said == 1) {
+            @autoreleasepool {
+                teardown_gpu_state("gpu watchdog", 1, NULL, NULL, NULL);
+            }
+            _exit(86);
+        }
+    }
+    return NULL;
+}
+static void cbt_start_watch(void)
+{
+    if (atomic_exchange(&cbt_watch_started, 1) != 0) return;
+    if (cbt_env_long("MACBOX_METAL_CB_WATCHDOG_S", 10) == 0) return;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &attr, cbt_watch_thread, NULL);
+    pthread_attr_destroy(&attr);
+}
+// Counts a command buffer about to be committed; the slot goes to `cbt_end`.
+static int cbt_begin(const char *label, u64 serial)
+{
+    if (__builtin_expect(!atomic_load_explicit(&cbt_watch_started, memory_order_relaxed), 0)) cbt_start_watch();
+    atomic_fetch_add(&cbt_inflight, 1);
+    atomic_fetch_add_explicit(&cbt_committed, 1, memory_order_relaxed);
+    u64 now = cbt_now_ns();
+    unsigned at = atomic_fetch_add_explicit(&cbt_next, 1, memory_order_relaxed);
+    for (unsigned n = 0; n < 16; n++) {
+        unsigned i = (at + n) % CBT_SLOTS;
+        u64 empty = 0;
+        if (atomic_compare_exchange_strong(&cbt_table[i].since_ns, &empty, now)) {
+            atomic_store_explicit(&cbt_table[i].label, label, memory_order_relaxed);
+            atomic_store_explicit(&cbt_table[i].serial, serial, memory_order_relaxed);
+            return (int)i;
+        }
+    }
+    return -1; // counted, not listed
+}
+static void cbt_end(int slot)
+{
+    if (slot >= 0) atomic_store_explicit(&cbt_table[slot].since_ns, 0, memory_order_release);
+    atomic_fetch_sub(&cbt_inflight, 1);
+}
+// Commits `cb`, counted until its completion handlers have run (this one last).
+static void commit_tracked(id<MTLCommandBuffer> cb, const char *label, u64 serial)
+{
+    if (!cb) return;
+    int slot = cbt_begin(label, serial);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        cbt_end(slot);
+    }];
+    [cb commit];
+}
+// Waits until nothing is in flight; returns how many still are at the deadline.
+static long cbt_wait_idle(u64 timeout_ms)
+{
+    u64 deadline = cbt_now_ns() + timeout_ms * 1000000ull;
+    for (;;) {
+        long n = atomic_load(&cbt_inflight);
+        if (n <= 0) return 0;
+        if (cbt_now_ns() >= deadline) return n;
+        usleep(1000);
+    }
+}
 // Command buffers on `queue` wait for the one before through
 // `queue_order_fast`, a plain MTLEvent: a wait on the MTLSharedEvent leaves
 // the GPU idle between command buffers (about 75 us each), a wait on a
@@ -210,7 +353,7 @@ static int order_release(u64 seq)
     id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
     if (!r) return bumped;
     [r encodeSignalEvent:queue_order_fast value:top];
-    [r commit];
+    commit_tracked(r, "order-recovery", top);
     return bumped;
 }
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
@@ -4232,7 +4375,7 @@ static void *ap_worker_main(void *unused)
                 track_drawable_gpu(cb1);
                 fgp_watch(d_interp, 1, 0.0);
                 [cb1 presentDrawable:d_interp];
-                [cb1 commit];
+                commit_tracked(cb1, "async-present-1", 0);
 
                 // 2) Paced real frame
                 id<MTLTexture> rtarget = d_real.texture;
@@ -4288,7 +4431,7 @@ static void *ap_worker_main(void *unused)
                 track_drawable_gpu(cb2);
                 fgp_watch(d_real, 2, job.pace_dt);
                 [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
-                [cb2 commit];
+                commit_tracked(cb2, "async-present-2", 0);
             } else if (ap_queue) {
                 // Always advance ap_done_ev so ring-slot waits on `queue` never stall.
                 id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
@@ -4300,7 +4443,7 @@ static void *ap_worker_main(void *unused)
                         bump_shared_event(ap_done_ev, done_v);
                     }
                 }];
-                [cb_nop commit];
+                commit_tracked(cb_nop, "async-present-nop", 0);
             }
             job.out_c = nil;
             job.cur_c = nil;
@@ -4635,7 +4778,7 @@ static NTSTATUS present(void *p)
                                 // Helper textures and buffers made resident after the commit above.
                                 commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 attach_residency(cb_interp);
-                                [cb_interp commit];
+                                commit_tracked(cb_interp, "fg-interp", a->frame);
 
                                 // 3-slot color ring rotation: prev <- curr <- spare <- old prev.
                                 id<MTLTexture> old_prev = fg_prev_color;
@@ -4968,7 +5111,7 @@ static NTSTATUS present(void *p)
                                 // Helper textures and buffers made resident after the commit above.
                                 commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 attach_residency(cb_interp);
-                                [cb_interp commit];
+                                commit_tracked(cb_interp, "fg-interp", a->frame);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and present the already-copied `cur_c` as the paced real frame
@@ -5103,7 +5246,7 @@ static NTSTATUS present(void *p)
             [commands presentDrawable:drawable];
         }
         attach_residency(commands);
-        [commands commit];
+        commit_tracked(commands, "present", a->frame);
         maintain_residency_on_present(a->frame);
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
