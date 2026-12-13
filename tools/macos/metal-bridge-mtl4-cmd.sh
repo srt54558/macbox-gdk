@@ -612,7 +612,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         int locked = 1;
         if (gpu_dead()) {
             u64 dser = ++last_serial;
-            last_direct_serial = dser;
+            atomic_store_explicit(&last_direct_serial, dser, memory_order_release);
             mark_serial_done(dser);
             pthread_mutex_unlock(&submit_lock);
             a->serial = dser;
