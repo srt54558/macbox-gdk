@@ -13,7 +13,9 @@ Usage:
   ./macbox.sh                                  Auto-detect Mac RAM & launch last title (or pick .exe)
   ./macbox.sh <title.exe>                      Auto-detect Mac RAM & launch <title.exe>
   ./macbox.sh run [OPTIONS] <title.exe> [-- <title-args>...]
-  ./macbox.sh precompile [--jobs N] [--no-paired-waves] <game-dir>
+  ./macbox.sh precompile [--jobs N] [--preset <name>] [--no-paired-waves] <game-dir>
+                                               Translate with the shader settings of the preset
+                                               a run gets (automatic unless --preset is given)
   ./macbox.sh inspect <title.exe>
   ./macbox.sh config
   ./macbox.sh test
@@ -110,6 +112,8 @@ case "$1" in
         export MACBOX_CACHE_DIR="${MACBOX_CACHE_DIR:-$HOME/Library/Caches/macbox-gdk/cache}"
         export MACBOX_METAL_CACHE="${MACBOX_METAL_CACHE:-$HOME/Library/Caches/macbox-gdk/metal-cache}"
         PC_JOBS=""
+        PC_PRESET=""
+        PRECOMPILE=1
         while [ $# -gt 0 ]; do
             case "$1" in
                 --jobs)
@@ -117,6 +121,11 @@ case "$1" in
                     PC_JOBS="$2"; shift 2 ;;
                 --jobs=*)
                     PC_JOBS="${1#*=}"; shift ;;
+                --preset)
+                    [ $# -ge 2 ] || { echo "macbox: --preset requires a value" >&2; exit 1; }
+                    PC_PRESET="$2"; shift 2 ;;
+                --preset=*)
+                    PC_PRESET="${1#*=}"; shift ;;
                 --no-paired-waves)
                     export MACBOX_PAIRED_WAVES="0"; shift ;;
                 --paired-waves)
@@ -130,11 +139,8 @@ case "$1" in
                     break ;;
             esac
         done
-        if [ -n "$PC_JOBS" ]; then
-            exec sh "$ROOT/tools/macos/run.sh" translate --cache --jobs "$PC_JOBS" "$@"
-        else
-            exec sh "$ROOT/tools/macos/run.sh" translate --cache "$@"
-        fi
+        # Runs once the presets are defined (below), to translate with the
+        # shader settings of the preset a play session gets.
         ;;
     config|inspect)
         sub="$1"
@@ -331,6 +337,28 @@ detect_preset() {
     fi
     apply_preset "$PRESET"
 }
+
+if [ "${PRECOMPILE:-0}" = 1 ]; then
+    # Translate with the shader settings a play session would get: paired
+    # waves and their register cap come from the preset (the automatic one
+    # unless --preset names another) and are part of the shader cache key.
+    # Without them a warm-up fills entries the game never reads. As for a
+    # run, MACBOX_* values already set (or --paired-waves) win.
+    if [ -n "$PC_PRESET" ]; then
+        PRESET="$PC_PRESET"
+        apply_preset "$PRESET"
+    else
+        detect_preset
+    fi
+    [ -z "$ENV_PAIRED_WAVES" ] || export MACBOX_PAIRED_WAVES="$ENV_PAIRED_WAVES"
+    [ -z "$ENV_PAIRED_MAX_VGPRS" ] || export MACBOX_PAIRED_MAX_VGPRS="$ENV_PAIRED_MAX_VGPRS"
+    echo "macbox: precompiling with preset '$PRESET' shader settings (MACBOX_PAIRED_WAVES=${MACBOX_PAIRED_WAVES:-0})"
+    if [ -n "$PC_JOBS" ]; then
+        exec sh "$ROOT/tools/macos/run.sh" translate --cache --jobs "$PC_JOBS" "$@"
+    else
+        exec sh "$ROOT/tools/macos/run.sh" translate --cache "$@"
+    fi
+fi
 
 # Pass 1: find --preset first so explicit flags always override it regardless of order.
 i=1

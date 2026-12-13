@@ -3,7 +3,13 @@
 # on-disk DXIL and Metal binary archive caches before playing.
 #
 # Usage:
-#   tools/macos/prewarm.sh /path/to/your/title/executable.exe [extra run.sh args...]
+#   tools/macos/prewarm.sh [--preset <name>] /path/to/your/title/executable.exe [extra run.sh args...]
+#
+# The run uses the settings ./macbox.sh would play with: its preset (the
+# automatic one unless --preset names another) and its cache folders. The
+# preset's shader switches are part of the shader cache key, so a warm-up
+# with other settings fills entries the game never reads. MACBOX_* values
+# already set in the environment win, as they do for macbox.sh.
 #
 # Optional environment overrides:
 #   MACBOX_PREWARM_TIMEOUT=600   max seconds to wait (default: 600)
@@ -12,12 +18,36 @@
 #   MACBOX_METAL_CACHE=...       custom Metal binary archive cache path
 set -eu
 cd "$(dirname "$0")/../.."
-[ $# -ge 1 ] || {
-    echo "Usage: $0 /path/to/your/title/executable.exe [extra run.sh args...]" >&2
+usage() {
+    echo "Usage: $0 [--preset <name>] /path/to/your/title/executable.exe [extra run.sh args...]" >&2
     exit 1
 }
+PRESET=""
+CONSOLE=""
+case "${1:-}" in
+    --preset) [ $# -ge 2 ] || usage; PRESET="$2"; shift 2 ;;
+    --preset=*) PRESET="${1#*=}"; shift ;;
+esac
+[ $# -ge 1 ] || usage
 EXE="$1"
 shift
+
+# The environment macbox.sh resolves for this title (its --dry-run lines
+# `  MACBOX_NAME=value`). Absent macbox.sh, run.sh's own defaults apply.
+if [ -f macbox.sh ]; then
+    resolved=$(sh macbox.sh --dry-run ${PRESET:+--preset "$PRESET"} "$EXE") || {
+        echo "macbox prewarm: macbox.sh could not resolve the play settings" >&2
+        exit 1
+    }
+    # The console profile the preset picks, which decides what the title creates.
+    CONSOLE=$(printf '%s\n' "$resolved" | sed -n 's/.* --console \([a-z-]*\) .*/\1/p' | tail -n 1)
+    resolved=$(printf '%s\n' "$resolved" | sed -n 's/^  \(MACBOX_[A-Z0-9_]*=.*\)$/\1/p')
+    while IFS= read -r setting; do
+        [ -z "$setting" ] || export "$setting"
+    done <<EOF
+$resolved
+EOF
+fi
 TIMEOUT="${MACBOX_PREWARM_TIMEOUT:-600}"
 case "$TIMEOUT" in
     *[!0-9]*) echo "macbox prewarm: MACBOX_PREWARM_TIMEOUT must be a positive number of seconds" >&2; exit 1 ;;
@@ -44,7 +74,7 @@ MACBOX_PREWARM_ALL=1 \
 MACBOX_LOG=info \
 MACBOX_METAL_RETINA=0 \
 MACBOX_WINDOW_MAX="${MACBOX_WINDOW_MAX:-1280x720}" \
-  tools/macos/run.sh run --execute "$EXE" "$@" >"$LOG" 2>&1 &
+  tools/macos/run.sh run --execute ${CONSOLE:+--console "$CONSOLE"} "$EXE" "$@" >"$LOG" 2>&1 &
 PID=$!
 
 # The log is styled with ANSI escapes even when redirected (the title's

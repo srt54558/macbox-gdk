@@ -44,11 +44,33 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"\xD0\xCF\x11\xE0", "MSI/OLE"),
 ];
 
-/// Explicitly exempted format-constant tables checked by exact path and size.
-const BINARY_EXCEPTIONS: &[(&str, usize)] = &[(
+/// Explicitly exempted format-constant tables checked by exact path, size and
+/// content (64-bit FNV-1a of the reviewed bytes), so a changed table of the
+/// same size is not let through unreviewed.
+const BINARY_EXCEPTIONS: &[(&str, usize, u64)] = &[(
     "crates/gdk-formats/src/bcpack-tables.bin",
     77_982,
+    0x4808_7033_15ea_e4f0,
 )];
+
+/// 64-bit FNV-1a: tells the reviewed exempted bytes from any others.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Public known-answer digests, not fingerprints of anything shipped: RFC
+/// 1321's MD5 test suite, which the shader container's MD5 is tested on.
+const KNOWN_ANSWERS: &[&str] = &[
+    "d41d8cd98f00b204e9800998ecf8427e",
+    "900150983cd24fb0d6963f7d28e17f72",
+    "f96b697d7cb7938d525a2f31aaf161d0",
+    "d174ab98d277d9f5a5611c2c9f419d9f",
+    "57edf4a22be3c955ac49da2e2107b67a",
+    "ef1772b6dff9a122358552954ad0df65",
+    "3b0c8ac703f828b04c6c197006d17218",
+];
 
 /// Split marker literals so the checker can scan its own source.
 const FORBIDDEN_TEXT: &[(&str, &str)] = &[
@@ -81,9 +103,13 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
             }
             std::fs::read(file).with_context(|| format!("reading {path}"))?
         };
-        if let Some((_, expected_len)) = BINARY_EXCEPTIONS.iter().find(|(p, _)| *p == path) {
+        if let Some((_, expected_len, expected_digest)) =
+            BINARY_EXCEPTIONS.iter().find(|(p, ..)| *p == path)
+        {
             if content.len() != *expected_len {
                 violations.push(format!("{path}: unexpected size ({} != {expected_len})", content.len()));
+            } else if fnv1a(&content) != *expected_digest {
+                violations.push(format!("{path}: content differs from the reviewed table"));
             }
             continue;
         }
@@ -221,12 +247,55 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         const TEST_VALUES: &[&str] = &[
             "0123456789abcdef", "fedcba9876543210", "0011223344556677", "8899aabbccddeeff",
         ];
-        if ext.as_deref() == Some("rs") && lower.lines().flat_map(|line| line.split('"').skip(1)).any(|value| {
-            matches!(value.len(), 16 | 64)
-                && value.bytes().all(|b| b.is_ascii_hexdigit())
-                && !TEST_VALUES.contains(&value)
-        }) {
+        // 16 and 64 digits are the shapes of shader and file fingerprints;
+        // 32 and 40 are MD5 and SHA-1 digests.
+        let digest_shaped = |value: &str| {
+            matches!(value.len(), 16 | 32 | 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        if ext.as_deref() == Some("rs")
+            && lower
+                .lines()
+                .flat_map(|line| line.split('"').skip(1))
+                .any(|value| {
+                    digest_shaped(value)
+                        && !TEST_VALUES.contains(&value)
+                        && !KNOWN_ANSWERS.contains(&value)
+                })
+        {
             problems.push("hardcoded fingerprint-shaped string".to_owned());
+        }
+        // Documentation and configuration hold no digests at all. Build
+        // scripts and patches are not checked here: they pin the checksums
+        // of the open-source archives they download and upstream commits.
+        // A digest in a URL path (an upstream commit link) is not one.
+        if matches!(
+            ext.as_deref(),
+            Some("md" | "txt" | "toml" | "json" | "yml" | "yaml")
+        ) {
+            let mut rest = lower.as_str();
+            while let Some(start) = rest.find(|c: char| c.is_ascii_hexdigit()) {
+                let after_slash = rest[..start].ends_with('/');
+                let joined = rest[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+                let token = &rest[start..];
+                let len = token
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(token.len());
+                let word = &token[..len];
+                if !after_slash
+                    && !joined
+                    && matches!(len, 32 | 40 | 64)
+                    && digest_shaped(word)
+                    && !word.bytes().all(|b| b.is_ascii_digit())
+                {
+                    problems
+                        .push("digest-shaped string in documentation or configuration".to_owned());
+                    break;
+                }
+                rest = &token[len..];
+            }
         }
         let media_tags = ["<svg", "<img", "<video", "<audio", "<picture", "<iframe"];
         if (ext.as_deref() == Some("md") && lower.contains("!["))
