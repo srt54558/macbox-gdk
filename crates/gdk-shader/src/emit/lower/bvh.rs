@@ -459,8 +459,12 @@ impl Lower<'_> {
                         l.as_float(w[4 + 6 * i + j])
                     };
                 }
+                // Conservative outward slab expansion (1 + 2 * gamma_3 = 1 + 3 * 2^-23)
+                // covers rounding error across subtraction, reciprocal, and product so
+                // grazing rays touching a box do not falsely miss and leak sky behind walls.
+                let slab_grow = l.s.m.f32(0x3F80_0003);
                 if fast {
-                    let (mut near, mut far) = (zero, ray.extent);
+                    let (mut near, mut far) = (zero, inf);
                     for a in 0..3 {
                         // Use `(b - origin) * inv` rather than `fmad(b, inv, -origin*inv)`:
                         // for horizontal/axis-aligned rays (`dir == 0`, `inv = ±inf`),
@@ -480,6 +484,9 @@ impl Lower<'_> {
                         near = l.binary(35, n, near);
                         far = l.binary(36, x, far);
                     }
+                    let far = l.s.m.bin(blk, Bin::Mul, far, slab_grow);
+                    l.s.m.mark_strict_fp(far);
+                    let far = l.binary(36, far, ray.extent);
                     let hit = l.s.m.cmp(blk, pred::OLE, near, far);
                     // Ordered box-validity check (`min <= max` per axis): rejects
                     // NaN/degenerate/empty BVH4 child slots that IEEE FMax/FMin
@@ -527,9 +534,11 @@ impl Lower<'_> {
                         let less = l.s.m.cmp(blk, pred::OLT, x, far);
                         far = l.s.m.select(blk, less, x, far);
                     }
+                    let far = l.s.m.bin(blk, Bin::Mul, far, slab_grow);
+                    l.s.m.mark_strict_fp(far);
                     // A NaN extent bounds nothing.
                     let less = l.s.m.cmp(blk, pred::OLT, ray.extent, far);
-                    far = l.s.m.select(blk, less, ray.extent, far);
+                    let far = l.s.m.select(blk, less, ray.extent, far);
                     let within = l.s.m.cmp(blk, pred::OLE, near, far);
                     let t = l.s.m.bool(true);
                     let not_nan = l.s.m.bin(blk, Bin::Xor, nan, t);

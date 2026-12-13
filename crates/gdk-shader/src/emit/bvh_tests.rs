@@ -91,6 +91,7 @@ fn boxes(w: &[u32], box16: bool, ray: &Ray) -> [u32; 4] {
                 far = x;
             }
         }
+        far *= f32::from_bits(0x3F80_0003);
         if ray.extent < far {
             far = ray.extent;
         }
@@ -232,6 +233,14 @@ fn nan_bounds_miss() {
     let mut ray = along_x();
     ray.origin[1] = f32::NAN;
     assert_eq!(boxes(&w, false, &ray), [INVALID; 4]);
+}
+
+#[test]
+fn grazing_box_intersection_does_not_false_miss() {
+    let ray = Ray::new([0.0, 0.0, 0.0], [0.5, 0.640625, 0.0], 2.0);
+    let grazing = [0.5, 0.0, -1.0, 1.0, 0.640625, 1.0];
+    let w = box32([grazing, EMPTY, EMPTY, EMPTY]);
+    assert_eq!(boxes(&w, false, &ray), [1, INVALID, INVALID, INVALID]);
 }
 
 #[test]

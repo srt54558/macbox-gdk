@@ -683,6 +683,10 @@ struct Lower<'a> {
     /// block's end), for a one-wave group split across host waves
     /// ([`split_wave_barriers`]).
     split_barriers: Set<(usize, usize)>,
+    /// Subset of `split_barriers` that must also flush device UAV memory
+    /// (`1 | 2 | 8`), both barriers placed by `uav_order` and existing LDS
+    /// split barriers that discharge a live UAV dependency.
+    split_uav_barriers: Set<(usize, usize)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword ([`packed_half`]).
     half_outputs: HashMap<u8, bool>,
@@ -1088,6 +1092,7 @@ impl<'a> Lower<'a> {
         let paired = lockstep.is_some_and(|l| l.paired);
         let (mut halves, mut halves_refused) = (false, None);
         let mut split_barriers = Set::default();
+        let mut split_uav_barriers = Set::default();
         let mut computed_alike: Option<HashSet<Value>> = None;
         if let StageIo::Cs(cs) = x.native.io {
             let group = cs.threads.iter().product::<u32>();
@@ -1230,11 +1235,15 @@ impl<'a> Lower<'a> {
                     .flatten();
                 uav_order::note(order.as_ref());
                 // Ordered with group barriers that fence UAVs too (title memory
-                // stores do not count for `writes_uavs` above).
+                // stores do not count for `writes_uavs` above). Existing LDS
+                // split barriers that discharge a UAV dependency are upgraded
+                // to fence UAV memory as well.
                 if x.mac.halves_order
                     && let Some(order) = order
-                    && !order.barriers.is_empty()
+                    && (!order.barriers.is_empty() || !order.uav_syncs.is_empty())
                 {
+                    split_uav_barriers.extend(order.barriers.iter().copied());
+                    split_uav_barriers.extend(order.uav_syncs.iter().copied());
                     split_barriers.extend(order.barriers);
                     writes_uavs = true;
                 }
@@ -1408,6 +1417,7 @@ impl<'a> Lower<'a> {
             mesh_plan: None,
             no_barrier,
             split_barriers,
+            split_uav_barriers,
             half_outputs: half_outputs(&x.native.io),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -2227,7 +2237,11 @@ impl<'a> Lower<'a> {
                     self.has_discard = true;
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.tgsm_barrier(self.cur);
+                    if self.split_uav_barriers.contains(&(b, i)) {
+                        self.group_barrier(true);
+                    } else {
+                        self.tgsm_barrier(self.cur);
+                    }
                 }
                 self.level = self.cur;
                 if self.paired {
@@ -2250,7 +2264,11 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.tgsm_barrier(self.cur);
+                if self.split_uav_barriers.contains(&(b, p.blocks[b].insts.len())) {
+                    self.group_barrier(true);
+                } else {
+                    self.tgsm_barrier(self.cur);
+                }
             }
             if self.paired && self.lds_last == Some(true) {
                 self.lds_fence();
@@ -3539,6 +3557,19 @@ impl<'a> Lower<'a> {
         let product_lo = m.bin(c, Bin::Sub, product, product_hi);
         let addend_lo = m.bin(c, Bin::Sub, addend, addend_hi);
         let error = m.bin(c, Bin::Add, product_lo, addend_lo);
+        // Keep TwoSum strictly IEEE-754 under `fast_fp` so FMA contraction or
+        // fast-math flags cannot erase the error term.
+        for v in [
+            product,
+            sum,
+            addend_hi,
+            product_hi,
+            product_lo,
+            addend_lo,
+            error,
+        ] {
+            m.mark_strict_fp(v);
+        }
         // Saturation only changes the sum to an endpoint, neither a midpoint.
         let sum = if clamp { self.unary(7, sum) } else { sum };
         let bits = self.as_int(sum);
@@ -8400,7 +8431,7 @@ impl<'a> Lower<'a> {
             } else {
                 self.half_fsrc(inst, 2)?
             };
-            if name == "v_fma_f16" && self.mode16 != Some(3) && !self.f16_host() {
+            if matches!(name, "v_fma_f16" | "v_fmac_f16") && self.mode16 != Some(3) {
                 if v.omod != 0 {
                     return Err("an output modifier on a 16-bit operation");
                 }
@@ -8706,18 +8737,21 @@ impl<'a> Lower<'a> {
                 }
             }
             let r = if float {
-                let mut f = match op {
-                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    "min_f16" => self.max_min(false, xs[0], xs[1]),
-                    "max_f16" => self.max_min(true, xs[0], xs[1]),
-                    // shortcut: FMad in f32, as v_fma_f16.
-                    _ => self.fmad(xs[0], xs[1], xs[2]),
-                };
-                if v.clamp {
-                    f = self.unary(7, f);
+                if matches!(op, "fma_f16" | "fmac_f16") && self.mode16 != Some(3) {
+                    self.fma_f16(xs[0], xs[1], xs[2], v.clamp)
+                } else {
+                    let mut f = match op {
+                        "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                        "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                        "min_f16" => self.max_min(false, xs[0], xs[1]),
+                        "max_f16" => self.max_min(true, xs[0], xs[1]),
+                        _ => self.fmad(xs[0], xs[1], xs[2]),
+                    };
+                    if v.clamp {
+                        f = self.unary(7, f);
+                    }
+                    self.narrow16(f)
                 }
-                self.narrow16(f)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {

@@ -214,4 +214,25 @@ fn the_barrier_is_written() {
     };
     let (off, on) = (lower(false), lower(true));
     assert_eq!(on.barriers, off.barriers + 1);
+    assert_eq!(
+        on.barrier_modes,
+        vec![Some(1 | 2 | 8)],
+        "UAV-order split barrier must fence device UAV memory (mode 11), not LDS only (mode 9)"
+    );
+}
+
+#[test]
+fn pre_existing_split_sync_discharging_uav_order_is_marked_for_uav_fence() {
+    let body = cat(&[&store(0, 0), &load(4, 4), &[S_WAITCNT_VM], &store(4, 8)]);
+    let words = program(&body);
+    let native = native(&words, 64, 0);
+    let p = ir::build(&native.code, true, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let base = analyze(&p, &st, &native, &res, &Set::default()).unwrap();
+    assert_eq!(base.barriers.len(), 1);
+    let existing = base.barriers.clone();
+    let with_lds_sync = analyze(&p, &st, &native, &res, &existing).unwrap();
+    assert!(with_lds_sync.barriers.is_empty());
+    assert_eq!(with_lds_sync.uav_syncs, existing);
 }

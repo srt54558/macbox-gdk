@@ -98,29 +98,38 @@ impl ValueReaders {
             if depth >= 8 {
                 return false;
             }
+            if let Some(phi_outs) = self.phis.get(&v) {
+                for &out in phi_outs {
+                    if seen.insert(out) {
+                        stack.push((out, depth + 1));
+                    }
+                }
+            }
             if let Some(next_sites) = self.insts.get(&v) {
                 for &(ub, ui) in next_sites {
                     let u = &p.blocks[ub].insts[ui];
                     if matches!(
                         u.name(),
-                        "v_rcp_f32"
-                            | "v_rsq_f32"
-                            | "v_sqrt_f32"
-                            | "v_log_f32"
-                            | "v_div_scale_f32"
-                            | "v_div_fixup_f32"
+                        "v_exp_f32"
+                            | "v_cos_f32"
+                            | "v_fract_f32"
+                            | "v_mul_legacy_f32"
+                            | "v_mad_legacy_f32"
+                            | "v_mac_legacy_f32"
                     ) {
-                        return false;
+                        continue;
                     }
                     if is_float_only(u)
-                        && !matches!(
+                        || matches!(
                             u.name(),
-                            "v_exp_f32"
-                                | "v_cos_f32"
-                                | "v_fract_f32"
-                                | "v_mul_legacy_f32"
-                                | "v_mad_legacy_f32"
-                                | "v_mac_legacy_f32"
+                            "v_mov_b32"
+                                | "v_cndmask_b32"
+                                | "v_readlane_b32"
+                                | "v_readfirstlane_b32"
+                                | "ds_swizzle_b32"
+                                | "ds_bpermute_b32"
+                                | "v_permlane16_b32"
+                                | "v_permlanex16_b32"
                         )
                     {
                         for &(_, out) in &u.writes {
@@ -128,6 +137,19 @@ impl ValueReaders {
                                 stack.push((out, depth + 1));
                             }
                         }
+                        continue;
+                    }
+                    // Terminal float writes after a float-only arithmetic consumer
+                    // do not turn signed zero into -Inf/NaN; reject all other
+                    // consumers (rcp/rsq/sqrt/log/div/class/cvt/bitwise/compare).
+                    let terminal_store = u.name().starts_with("buffer_store")
+                        || u.name().starts_with("tbuffer_store")
+                        || u.name().starts_with("global_store")
+                        || u.name().starts_with("flat_store")
+                        || u.name().starts_with("image_store")
+                        || u.name() == "exp";
+                    if !terminal_store {
+                        return false;
                     }
                 }
             }

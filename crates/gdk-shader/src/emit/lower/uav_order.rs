@@ -40,6 +40,9 @@ pub(crate) struct Order {
     /// the instruction index being the block's length for its end (as
     /// [`super::split_wave_barriers`]).
     pub barriers: Set<(usize, usize)>,
+    /// Pre-existing split-wave LDS syncs that discharge a live UAV dependency
+    /// and therefore must also flush UAV memory (`1 | 2 | 8`).
+    pub uav_syncs: Set<(usize, usize)>,
     /// Loads and atomics in divergent code that a store since the last
     /// barrier may precede in the other host wave, with no block every lane
     /// runs together between: no barrier can go there.
@@ -118,20 +121,12 @@ pub(super) fn applies(x: &Parts) -> bool {
     }
 }
 
-/// The used-resource index & entry a descriptor falls in (`Lower::used_kind`,
-/// as a free function).
-fn used_kind<'a>(
+/// The used-resource index & entry a leaf descriptor falls in.
+fn leaf_used_kind<'a>(
     native: &'a NativeProgram,
     scalar: &HashMap<Site, Address>,
     src: &Source,
 ) -> Option<(usize, &'a UsedResource)> {
-    if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } = src
-    {
-        return used_kind(native, scalar, args.first()?);
-    }
-    if let Source::LanePhi { args, .. } = src {
-        return args.iter().flatten().find_map(|a| used_kind(native, scalar, a));
-    }
     if let Source::Built { address, .. } = src {
         let rp = native.layout.get(address.param)?;
         return native
@@ -159,6 +154,55 @@ fn used_kind<'a>(
         .max_by_key(|(_, u)| u.table_offset_dwords)
 }
 
+/// Union of resource bitmasks across every alternative leaf of `src`
+/// (handling `Phi`, `Select`, `Lanes`, and `LanePhi` completely).
+/// When `uav_only` is true, returns `Some(mask)` if any leaf is a UAV
+/// (widening to `ALL_RES` if another leaf is unresolved); when false,
+/// any unresolved or empty leaf set conservatively sets `ALL_RES`.
+fn source_res_mask(
+    native: &NativeProgram,
+    scalar: &HashMap<Site, Address>,
+    src: &Source,
+    uav_only: bool,
+) -> Option<u64> {
+    let leaves = src.leaves();
+    if leaves.is_empty() {
+        return (!uav_only).then_some(ALL_RES);
+    }
+    let mut mask = 0u64;
+    let mut saw_uav = false;
+    let mut saw_unknown = false;
+    for leaf in leaves {
+        match leaf_used_kind(native, scalar, leaf) {
+            Some((idx, u)) => {
+                if !uav_only || u.kind == ResourceType::Uav {
+                    mask |= res_bit(Some(idx));
+                    if u.kind == ResourceType::Uav {
+                        saw_uav = true;
+                    }
+                }
+            }
+            None => {
+                saw_unknown = true;
+            }
+        }
+    }
+    if uav_only {
+        if !saw_uav {
+            return None;
+        }
+        if saw_unknown {
+            mask |= ALL_RES;
+        }
+        Some(mask)
+    } else {
+        if saw_unknown || mask == 0 {
+            mask |= ALL_RES;
+        }
+        Some(mask)
+    }
+}
+
 /// The UAV accesses and barriers of each block, in order.
 fn accesses(
     p: &Program,
@@ -174,18 +218,14 @@ fn accesses(
         .map(|d| (d.site, &d.source))
         .collect();
     let uav_res = |site: Site| -> Option<u64> {
-        let (idx, u) = descriptors
-            .get(&site)
-            .and_then(|src| used_kind(native, &scalar, src))?;
-        (u.kind == ResourceType::Uav).then_some(res_bit(Some(idx)))
+        let src = descriptors.get(&site)?;
+        source_res_mask(native, &scalar, src, true)
     };
     let site_res = |site: Site| -> u64 {
-        res_bit(
-            descriptors
-                .get(&site)
-                .and_then(|src| used_kind(native, &scalar, src))
-                .map(|(idx, _)| idx),
-        )
+        descriptors
+            .get(&site)
+            .and_then(|src| source_res_mask(native, &scalar, src, false))
+            .unwrap_or(ALL_RES)
     };
     // Title memory: loads of it may see stores through views.
     let mutable_res = |site: Site| -> Option<u64> {
@@ -371,6 +411,7 @@ pub(crate) fn analyze_with(
             .collect();
         let order = Order {
             barriers: Set::default(),
+            uav_syncs: Set::default(),
             unordered,
         };
         return order.needed().then_some(order);
@@ -421,6 +462,12 @@ pub(crate) fn analyze_with(
                 .iter()
                 .fold(Since::default(), |a, &q| a.or(out[q]));
             for &(i, op) in &ops[b] {
+                if op == Op::Sync
+                    && (since.written | since.atomic) != 0
+                    && syncs.contains(&(b, i))
+                {
+                    found.uav_syncs.insert((b, i));
+                }
                 if since.stale(op) {
                     if step[b] {
                         found.barriers.insert((b, i));
@@ -448,7 +495,7 @@ pub(crate) fn analyze_with(
             changed |= std::mem::replace(&mut out[b], since) != since;
         }
         if !changed {
-            return found.needed().then_some(found);
+            return (found.needed() || !found.uav_syncs.is_empty()).then_some(found);
         }
     }
 }

@@ -463,6 +463,7 @@ fn the_host_fma_differs_only_where_the_f32_sum_lands_on_an_f16_midpoint() {
         (0x0400, 0x1000, 1, 2, 2),                // a tie between denormals
         (0x7BFF, 0x3C00, 0x4C00, 0x7C00, 0x7C00), // 65,504 + 16: overflow at the midpoint
         (0x7BFF, 0x3C00, 0x4BFF, 0x7BFF, 0x7BFF), // just below it
+        (0x3E00, 0x7955, 0x8400, 0x7BFF, 0x7C00), // 1.5 * 43,680 - 2^-14: finite 65,504 vs f32 double-round +Inf
         (0x8000, 0x3C00, 0x8000, 0x8000, 0x8000), // -0 * 1 + -0
         (0x8000, 0x3C00, 0x0000, 0x0000, 0x0000), // -0 * 1 + 0
         (0x3C00, 0x3C00, 0xBC00, 0x0000, 0x0000), // 1 - 1: +0
@@ -687,15 +688,15 @@ fn the_switch_narrows_through_the_hosts_conversion() {
             "v_fma_f16",
             vop3(0x34B, 0, [v1, v2, v3], false).to_vec(),
             1,
-            1,
+            0,
         ),
         (
             "v_fma_f16 clamp",
             vop3(0x34B, 0, [v1, v2, v3], true).to_vec(),
             1,
-            1,
+            0,
         ),
-        ("v_pk_fma_f16", vop3p(0x0E, 0, [v1, v2, v3]).to_vec(), 2, 2),
+        ("v_pk_fma_f16", vop3p(0x0E, 0, [v1, v2, v3]).to_vec(), 2, 0),
         (
             "v_pk_mul_f16",
             vop3p(0x10, 0, [v1, v2, 0x80]).to_vec(),
@@ -1068,6 +1069,7 @@ mod gpu {
             [0x0400, 0x1000, 1],
             [0x7BFF, 0x3C00, 0x4C00],
             [0x7BFF, 0x3C00, 0x4BFF],
+            [0x3E00, 0x7955, 0x8400],
             [0x8000, 0x3C00, 0x8000],
             [0x3C00, 0x3C00, 0xBC00],
             [0x7C00, 0x3C00, 0x3C00],
@@ -1091,7 +1093,7 @@ mod gpu {
             (
                 "v_fma_f16, host form",
                 true,
-                fma_host as fn(u16, u16, u16) -> u16,
+                fma_exact as fn(u16, u16, u16) -> u16,
             ),
             ("v_fma_f16, exact form (control)", false, fma_exact),
         ] {

@@ -756,4 +756,27 @@ fn agx_fast_valu_collapses_minmax_interval_clamps_and_legacy_mul() {
         rcp_with_agx.shape.instructions,
         exp_with_agx.shape.instructions,
     );
+
+    // 5. `v_max_f32` -> `v_mul_f32` -> `v_mov_b32` -> `v_rcp_f32` must preserve
+    //    signed-zero ordering across intermediate register copies and joins.
+    let max_mul_mov_rcp = [
+        vop2(V_MAX_F32, 3, vg(1), 2),
+        vop2(0x08, 3, ONE, 3),        // v_mul_f32(1.0, v3)
+        vop1(0x01, 3, vg(3)),         // v_mov_b32 v3, v3
+        vop1(0x2A, 0, vg(3)),         // v_rcp_f32
+    ];
+    let max_mul_mov_exp = [
+        vop2(V_MAX_F32, 3, vg(1), 2),
+        vop2(0x08, 3, ONE, 3),
+        vop1(0x01, 3, vg(3)),
+        vop1(0x25, 0, vg(3)),         // v_exp_f32
+    ];
+    let copy_rcp = lowered(&max_mul_mov_rcp, base);
+    let copy_exp = lowered(&max_mul_mov_exp, base);
+    assert!(
+        copy_rcp.shape.instructions > copy_exp.shape.instructions,
+        "v_max_f32 -> v_mul_f32 -> v_mov_b32 -> v_rcp_f32 must keep signed-zero guard (rcp={} vs exp={})",
+        copy_rcp.shape.instructions,
+        copy_exp.shape.instructions,
+    );
 }
