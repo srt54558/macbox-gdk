@@ -2703,8 +2703,11 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 int rejected = fg_cal_state == 3;
                 os_unfair_lock_unlock(&fg_cal_lock);
                 if (rejected) break;
-                int pi = (o[2] & 1ull) ? 1 : 0;
-                if (fg_pre_forced() >= 0 && pi != fg_pre_forced()) break;
+                // The copy this mark calls for, if the pass is the first to run
+                // since the texture's last present (MACBOX_FG_AUTO_UI_PRE).
+                int pi = fg_preui_mark((o[2] & 2ull) ? 0 : (uintptr_t)(__bridge void *)ptex, (o[2] & 1ull) != 0,
+                                       (uint32_t)(o[2] >> 32));
+                if (pi < 0) break;
                 if (!cb_retain) cb_retain = [NSMutableArray new];
                 id<MTLTexture> pdst = mfx_ensure_private_tex(
                     &fg_preui_tex[pi], &fg_preui_w[pi], &fg_preui_h[pi], &fg_preui_fmt[pi], &fg_preui_usage[pi],
@@ -2719,8 +2722,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 ce4_stages_dirty |= MTLStageBlit;
                 M4_BLIT_MARK_UNTRACKED();
                 st_benc++;
-                fg_preui_valid[pi] = 1;
-                fg_preui_src[pi] = (o[2] & 2ull) ? 0 : (uintptr_t)(__bridge void *)ptex;
+                fg_preui_copied(pi, ptex, (o[2] & 2ull) != 0);
                 static _Atomic int fg_preui_said4[2];
                 if (!atomic_exchange(&fg_preui_said4[pi], 1))
                     fprintf(stderr, "macbox_metal: fg auto: first pre-UI copy %s the first pass %lux%lu fmt=%lu (ui=mask eps=%.3f)\n",

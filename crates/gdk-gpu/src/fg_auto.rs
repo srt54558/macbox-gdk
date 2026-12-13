@@ -26,12 +26,17 @@
 //! last presented: one as that pass left it (the scene's upscale or resolve,
 //! when a render pass makes it) and one as it was before that pass began
 //! (the scene, when a compute pass or a copy made it and the first render
-//! pass already draws UI). "First" is per texture and present, not per
-//! frame number: the title's frame counter starts the next frame while the
-//! last one's passes are still being recorded, so a frame-number boundary can
-//! fall between the scene's pass and the UI's. The bridge interpolates the
-//! pre-UI images of the copy whose difference to the final image looks like
-//! UI and shows the current real frame's pixels wherever its final image
+//! pass already draws UI). Which pass is the first is not known here: a
+//! title records its command lists on several threads, so the pass that
+//! composites the UI layer can be recorded before the one that resolves the
+//! scene, and the title's frame counter starts the next frame while the last
+//! one's passes are still being recorded. So every render pass into a
+//! presented texture is marked, before it begins and after it ends (with
+//! its draws), and the bridge, which runs the passes in the order the title
+//! submitted them, counts them per texture since its last present, takes the
+//! copies around the first one and picks the copy by what the passes look
+//! like (`MACBOX_FG_AUTO_UI_PRE`). The bridge interpolates the pre-UI images
+//! and shows the current real frame's pixels wherever its final image
 //! differs from that pre-UI image (the UI).
 //!
 //! It logs (`fg auto:`) the top candidates and every render-target shape
@@ -159,16 +164,20 @@ pub(crate) struct Snap {
     pub(crate) flags: u64,
 }
 
-/// A pre-UI copy of the presented texture (`Stream::fg_preui`).
+/// A mark at a render pass into a presented texture (`Stream::fg_preui`):
+/// the bridge copies the texture there when the pass is the first it runs
+/// since the texture's last present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PreUi {
     pub(crate) texture: u64,
     pub(crate) size: [u32; 2],
     /// [`PREUI_BEFORE`], [`PREUI_BY_SHAPE`].
     pub(crate) flags: u64,
+    /// The pass's draws (0 before it begins).
+    pub(crate) draws: u32,
 }
 
-/// The copy is of the texture before the pass begins (else after it ends).
+/// The mark is before the pass begins (else after it ends).
 pub(crate) const PREUI_BEFORE: u64 = 1;
 /// The texture was found by shape, not as a presented one: the bridge pairs
 /// the copy with whatever is presented.
@@ -317,9 +326,9 @@ pub(crate) enum Event {
     Locked(Key, usize),
     /// Replaced the lock: (old, new, frames of the last [`RELOCK_WINDOW`]).
     Relocked(Key, Key, usize),
-    /// The pre-UI copy's target: size, format, pass ordinal, the pass's
-    /// draws, whether it was found by handle (else by shape), and whether
-    /// the pass has a depth target.
+    /// The presented texture's first pass recorded since its present: size,
+    /// format, pass ordinal, the pass's draws, whether it was found by
+    /// handle (else by shape), and whether the pass has a depth target.
     PreUi(u32, u32, u64, u32, u32, bool, bool),
     /// The snapshotted velocity pass's viewport (x, y, width, height;
     /// `None`: none set) and the velocity target's size.
@@ -377,7 +386,7 @@ pub(crate) struct Detector {
     present_by_handle_at: u64,
     /// Presented textures (or, by shape, textures of their shape) a pass
     /// with draws wrote since they were last presented (by shape: since the
-    /// frame began): the next pass into one is not its first.
+    /// frame began), as recorded: for the report and the log.
     preui_written: Vec<u64>,
     /// What the last `ui pre-ui target` line said (no pass ordinal: it
     /// moves with the frame boundary).
@@ -469,8 +478,8 @@ impl Detector {
         (actions, std::mem::take(&mut self.pending), report)
     }
 
-    /// A render pass into `colors` is about to begin: the copy of a
-    /// presented texture it is the first to write, as it is before the pass.
+    /// A render pass into `colors` is about to begin: the mark before it
+    /// when it writes a presented texture.
     pub(crate) fn pass_begins(&mut self, colors: &[Target]) -> Option<PreUi> {
         if self.locked.is_none() || ui_mode() != UiMode::Mask {
             return None;
@@ -478,13 +487,11 @@ impl Detector {
         let (c, by_handle) = colors
             .iter()
             .find_map(|c| self.is_present(c).map(|b| (*c, b)))?;
-        if self.preui_written.contains(&c.handle) {
-            return None;
-        }
         Some(PreUi {
             texture: c.handle,
             size: [c.w, c.h],
             flags: PREUI_BEFORE | if by_handle { 0 } else { PREUI_BY_SHAPE },
+            draws: 0,
         })
     }
 
@@ -563,39 +570,41 @@ impl Detector {
         }
         self.ui_frame.passes += 1;
         self.ui_frame.draws += u64::from(pass.draws);
-        if self.preui_written.contains(&c.handle) {
-            return None;
+        // The first pass recorded since the present, for the report and the
+        // log only: the bridge finds the first one it runs.
+        if !self.preui_written.contains(&c.handle) {
+            if self.preui_written.len() >= 64 {
+                self.preui_written.remove(0);
+            }
+            self.preui_written.push(c.handle);
+            self.ui_frame.firsts += 1;
+            self.ui_frame.first_draws += u64::from(pass.draws);
+            let depth = pass.depth.is_some();
+            let now = (c.w, c.h, c.fmt, pass.draws, by_handle, depth);
+            if self.locked.is_some() && ui_mode() == UiMode::Mask && self.preui_last != Some(now) {
+                self.preui_last = Some(now);
+                if self.preui_lines < MAX_PREUI_LINES {
+                    self.preui_lines += 1;
+                    self.pending.push(Event::PreUi(
+                        c.w,
+                        c.h,
+                        c.fmt,
+                        self.ordinal,
+                        pass.draws,
+                        by_handle,
+                        depth,
+                    ));
+                }
+            }
         }
-        if self.preui_written.len() >= 64 {
-            self.preui_written.remove(0);
-        }
-        self.preui_written.push(c.handle);
-        self.ui_frame.firsts += 1;
-        self.ui_frame.first_draws += u64::from(pass.draws);
         if self.locked.is_none() || ui_mode() != UiMode::Mask {
             return None;
-        }
-        let depth = pass.depth.is_some();
-        let now = (c.w, c.h, c.fmt, pass.draws, by_handle, depth);
-        if self.preui_last != Some(now) {
-            self.preui_last = Some(now);
-            if self.preui_lines < MAX_PREUI_LINES {
-                self.preui_lines += 1;
-                self.pending.push(Event::PreUi(
-                    c.w,
-                    c.h,
-                    c.fmt,
-                    self.ordinal,
-                    pass.draws,
-                    by_handle,
-                    depth,
-                ));
-            }
         }
         Some(PreUi {
             texture: c.handle,
             size: [c.w, c.h],
             flags: if by_handle { 0 } else { PREUI_BY_SHAPE },
+            draws: pass.draws,
         })
     }
 
@@ -999,7 +1008,7 @@ pub(crate) fn pass_ended(frame: u64, pass: &Pass) -> Actions {
             },
             Event::PreUi(w, h, f, pass, draws, by_handle, depth) => {
                 tracing::info!(
-                    "fg auto: ui pre-ui target {w}x{h} fmt={f} (first writer since its last present: {draws} draws, {} depth target, by {}, pass#={pass} of the frame; copied before and after it; logged again on change)",
+                    "fg auto: ui pre-ui target {w}x{h} fmt={f} (first writer recorded since its last present: {draws} draws, {} depth target, by {}, pass#={pass} of the frame; the bridge copies around the first pass it runs; logged again on change)",
                     if depth { "with a" } else { "no" },
                     if by_handle { "handle" } else { "shape" }
                 );
@@ -1130,19 +1139,22 @@ mod tests {
         assert_ne!(snaps[0].flags & SNAP_DEPTH_REVERSED, 0);
         assert_ne!(snaps[0].flags & SNAP_RESET, 0);
         assert_ne!(snaps[0].flags & SNAP_CALIBRATE, 0);
-        // The pre-UI copy after the resolve, not after the UI pass.
+        // Every pass into the presented texture is marked with its draws:
+        // the bridge finds the first one it runs.
         assert_eq!(
             s[4].preui,
             Some(PreUi {
                 texture: 6,
                 size: [3840, 2160],
-                flags: 0
+                flags: 0,
+                draws: 1
             })
         );
-        assert!(s[5].preui.is_none());
-        // Before the resolve begins, a copy of the texture as it is.
-        let pre = d.pass_begins(&[t(6, 3840, 2160, 70)]).expect("written since the present");
-        assert!(pre.flags & PREUI_BEFORE != 0);
+        assert_eq!(s[5].preui.map(|p| (p.texture, p.flags, p.draws)), Some((6, 0, 4)));
+        // And before it begins.
+        let pre = d.pass_begins(&[t(6, 3840, 2160, 70)]).expect("a presented texture");
+        assert_eq!((pre.flags & PREUI_BEFORE, pre.draws), (PREUI_BEFORE, 0));
+        assert!(d.pass_begins(&[t(2, 2560, 1440, 70)]).is_none());
         // Later frames: once, after the second (last) velocity pass.
         f += 1;
         let s = frame(&mut d, f, true);
@@ -1202,10 +1214,10 @@ mod tests {
     }
 
     /// The title's frame counter moves on between the presented texture's
-    /// first pass and its UI pass: the copy still follows the first pass
-    /// since the present, never the UI pass.
+    /// first pass and its UI pass, and the UI pass can be recorded first:
+    /// both passes are marked whatever the order, for the bridge to count.
     #[test]
-    fn the_first_writer_is_per_present_not_per_frame_number() {
+    fn every_pass_into_the_presented_texture_is_marked() {
         let mut d = Detector::default();
         d.presented(6, 3840, 2160, 70);
         let vel = Pass {
@@ -1216,7 +1228,7 @@ mod tests {
             viewport: None,
         };
         let resolve = Pass { colors: vec![t(6, 3840, 2160, 70)], depth: None, depth_clear: None, draws: 1, viewport: None };
-        let ui = Pass { colors: vec![t(6, 3840, 2160, 70)], depth: Some(t(7, 3840, 2160, 260)), depth_clear: None, draws: 1, viewport: None };
+        let ui = Pass { colors: vec![t(6, 3840, 2160, 70)], depth: Some(t(7, 3840, 2160, 260)), depth_clear: None, draws: 3, viewport: None };
         let mut f = 0;
         for _ in 0..=LOCK_WINDOW {
             f += 1;
@@ -1230,11 +1242,21 @@ mod tests {
             f += 1;
             d.pass_ended(f, &vel);
             assert!(d.pass_begins(&resolve.colors).is_some_and(|p| p.flags == PREUI_BEFORE));
-            assert!(d.pass_ended(f, &resolve).0.preui.is_some_and(|p| p.flags == 0));
+            assert!(d.pass_ended(f, &resolve).0.preui.is_some_and(|p| p.flags == 0 && p.draws == 1));
             // The next frame begins here.
             f += 1;
-            assert!(d.pass_begins(&ui.colors).is_none());
-            assert!(d.pass_ended(f, &ui).0.preui.is_none());
+            assert!(d.pass_begins(&ui.colors).is_some_and(|p| p.flags == PREUI_BEFORE));
+            assert!(d.pass_ended(f, &ui).0.preui.is_some_and(|p| p.flags == 0 && p.draws == 3));
+            d.presented(6, 3840, 2160, 70);
+        }
+        // The UI pass recorded before the resolve: marked all the same.
+        for _ in 0..4 {
+            f += 1;
+            d.pass_ended(f, &vel);
+            assert!(d.pass_begins(&ui.colors).is_some());
+            assert!(d.pass_ended(f, &ui).0.preui.is_some_and(|p| p.draws == 3));
+            assert!(d.pass_begins(&resolve.colors).is_some());
+            assert!(d.pass_ended(f, &resolve).0.preui.is_some_and(|p| p.draws == 1));
             d.presented(6, 3840, 2160, 70);
         }
     }

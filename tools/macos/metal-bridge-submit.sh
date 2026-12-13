@@ -2630,10 +2630,11 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_FG_PREUI: {
-                // `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask`: the presented texture
-                // before (flags & 1) or after the first render pass into it since its
-                // last present; flags & 2: found by shape, pairs with any presented
-                // texture. Never fails the stream.
+                // `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask`: a render pass into a
+                // presented texture begins (flags & 1) or ended (with flags >> 32
+                // draws); copied here when it is the first one run since the
+                // texture's last present. flags & 2: found by shape, pairs with any
+                // presented texture. Never fails the stream.
                 if (len != 4 || !mfx_fg_enabled || !mfx_fg_ok || fg_ui_mode() != 0) break;
                 id<MTLTexture> ptex = o[0] ? OBJ(o[0]) : nil;
                 if (!ptex || ptex.textureType != MTLTextureType2D || ptex.sampleCount > 1
@@ -2643,9 +2644,11 @@ static NTSTATUS submit(void *p)
                 int rejected = fg_cal_state == 3;
                 os_unfair_lock_unlock(&fg_cal_lock);
                 if (rejected) break;
-                int pi = (o[2] & 1ull) ? 1 : 0;
-                // MACBOX_FG_AUTO_UI_PRE=before|after: that copy only (auto: both).
-                if (fg_pre_forced() >= 0 && pi != fg_pre_forced()) break;
+                // The copy this mark calls for, if the pass is the first to run
+                // since the texture's last present (MACBOX_FG_AUTO_UI_PRE).
+                int pi = fg_preui_mark((o[2] & 2ull) ? 0 : (uintptr_t)(__bridge void *)ptex, (o[2] & 1ull) != 0,
+                                       (uint32_t)(o[2] >> 32));
+                if (pi < 0) break;
                 if (!cb_retain) cb_retain = [NSMutableArray new];
                 id<MTLTexture> pdst = mfx_ensure_private_tex(
                     &fg_preui_tex[pi], &fg_preui_w[pi], &fg_preui_h[pi], &fg_preui_fmt[pi], &fg_preui_usage[pi],
@@ -2659,8 +2662,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromTexture:ptex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                            sourceSize:MTLSizeMake(ptex.width, ptex.height, 1) toTexture:pdst destinationSlice:0
                      destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                fg_preui_valid[pi] = 1;
-                fg_preui_src[pi] = (o[2] & 2ull) ? 0 : (uintptr_t)(__bridge void *)ptex;
+                fg_preui_copied(pi, ptex, (o[2] & 2ull) != 0);
                 static _Atomic int fg_preui_said[2];
                 if (!atomic_exchange(&fg_preui_said[pi], 1))
                     fprintf(stderr, "macbox_metal: fg auto: first pre-UI copy %s the first pass %lux%lu fmt=%lu (ui=mask eps=%.3f)\n",

@@ -14,17 +14,28 @@ cat <<'OBJC'
 // draws its UI into the presented image would have it warped by the
 // interpolator. `mask` interpolates the pre-UI images and shows the real
 // frame's final pixel (the newest real frame, unwarped) wherever the UI mask
-// is set. `K_FG_PREUI` gives two pre-UI copies of the presented texture
-// around its first render pass since it was last presented: as it was before
-// that pass ("before", default: the scene, when compute or a copy made it and
-// the first render pass already draws UI) and as that pass left it ("after":
-// the scene, when a render pass upscales or resolves it);
-// `MACBOX_FG_AUTO_UI_PRE=before|after|auto` picks one (only that copy is
-// taken). `auto` takes both and falls back from "before" to "after" only when
+// is set. `K_FG_PREUI` marks every render pass into a presented texture,
+// before it begins and after it ends (with its draws). The marks arrive in
+// the order the title submitted the passes, which is not the order it
+// recorded them in (a UI composite recorded on another thread can come
+// first there), so the first pass since the texture's last present is found
+// here (`fg_preui_mark`), and two pre-UI copies can be taken around it: the
+// texture as it was before that pass ("before": the scene, when compute or a
+// copy made it and the first render pass already draws UI) and as that pass
+// left it ("after": the scene, when a render pass upscales or resolves it
+// and later passes draw or composite the UI).
+// `MACBOX_FG_AUTO_UI_PRE=pass|before|after|auto` picks one. `pass` (default)
+// goes by the passes of the frame before: "after" when the first pass had
+// one draw and more passes followed (a full-screen resolve, then UI), else
+// "before"; only that copy is taken, and a frame whose passes say otherwise
+// has no pre-UI image (`fg_preui_pick`). `before` and `after` take that copy
+// only. `auto` takes both and falls back from "before" to "after" only when
 // "before" differs from the final image over more than 60% of it while
 // "after" differs over less than half that, for more than 2 s, and back when
 // "before" stays below 30% for 2 s (`fg_pre_update`); every switch resets the
-// interpolation history.
+// interpolation history. A frame without a pre-UI image is not interpolated
+// while such images were there recently (`fg_preui_stale`): the real frame
+// is shown instead of final images warped with their UI.
 //
 // The mask (`fg_ui_prepare`), on 4x4-pixel blocks: a block is UI where any
 // channel of any of its pixels differs between the final and the pre-UI image
@@ -116,6 +127,19 @@ static int fg_ui_zm(void)
     return z;
 }
 
+// Generated frames between two `fg auto: ui ...` measurement lines
+// (`MACBOX_FG_AUTO_UI_LOG`, default 600), and the lines at most.
+static u64 fg_ui_log_every(void)
+{
+    static int n = -1;
+    if (n < 0) n = fg_ui_env_int("MACBOX_FG_AUTO_UI_LOG", 600, 1, 100000);
+    return (u64)n;
+}
+static int fg_ui_log_cap(void)
+{
+    return getenv("MACBOX_FG_AUTO_UI_LOG") ? 100000 : 64;
+}
+
 // Mask black bars (`MACBOX_FG_AUTO_UI_BARS`, default 1).
 static int fg_ui_bars_on(void)
 {
@@ -135,12 +159,23 @@ static u64 fg_preui_w[2], fg_preui_h[2], fg_preui_fmt[2], fg_preui_usage[2];
 static int fg_preui_valid[2];
 static uintptr_t fg_preui_src[2];
 static u64 fg_preui_missing;
+// Render passes into presented textures since the last present, in the
+// order they ran (`fg_preui_mark`), under `submit_lock`: per texture (0:
+// found by shape) the passes with draws and the first one's draws.
+#define FG_PRE_TRACK 4
+static struct { uintptr_t src; uint32_t used, passes, first_draws; } fg_pre_track[FG_PRE_TRACK];
+// `MACBOX_FG_AUTO_UI_PRE=pass`: the copy the frame's passes are expected to
+// call for (0 after, 1 before), from the frame before.
+static int fg_pre_pass_use = 1;
+// `fg_preui_pick` calls, and the last one that found a pre-UI image.
+static u64 fg_pre_picks, fg_pre_last_hit;
+#define FG_PRE_RECENT 600
 // What `fg_prev_color` holds: 0 a final image, 1 the "after" pre-UI image,
 // 2 the "before" one.
 static int fg_prev_kind;
+static const char *const fg_pre_names[2] = { "after", "before" };
 // Which pre-UI copy the mask uses: 0 after, 1 before (`fg_pre_update`).
 static _Atomic int fg_pre_use = 1;
-static const char *const fg_pre_names[2] = { "after", "before" };
 // Interpolated-and-masked output and the real frame's final image, per async slot.
 static id<MTLTexture> fg_comp_ring[2];
 static u64 fg_comp_w[2], fg_comp_h[2], fg_comp_fmt[2], fg_comp_usage[2];
@@ -196,6 +231,13 @@ static uint32_t fg_ui_bar_said[4];
 
 static id<MTLComputePipelineState> fg_cal_pso, fg_zm_pso;
 static id<MTLComputePipelineState> fg_ui_detect_pso, fg_ui_bars_pso, fg_ui_hold_pso, fg_ui_zero_pso, fg_ui_static_pso;
+// `fg_ui_between`: per measured frame (16 slots), blocks where [0] the real
+// frames differ, [1] the generated frame differs from the newest real one,
+// [2] from both.
+#define FG_BTW_SLOTS 16u
+static id<MTLComputePipelineState> fg_ui_between_pso;
+static id<MTLBuffer> fg_btw_cnt;
+static u64 fg_btw_seq;
 static id<MTLFunction> fg_mask_vs, fg_mask_fs;
 static int fg_auto_lib_failed;
 static struct { u64 fmt; __strong id<MTLRenderPipelineState> pipe; } fg_mask_pipes[4];
@@ -403,6 +445,37 @@ static int fg_auto_lib(void)
         @"    if (on) m.xy = float2(0.0f);\n"
         @"    out.write(m, gid);\n"
         @"}\n"
+        @"struct FgBtwArgs { float eps; uint bw; uint bh; uint pad; };\n"
+        @"kernel void fg_ui_between(texture2d<float, access::read> gen [[texture(0)]],\n"
+        @"                          texture2d<float, access::read> fin [[texture(1)]],\n"
+        @"                          texture2d<float, access::read> prev [[texture(2)]],\n"
+        @"                          constant FgBtwArgs &a [[buffer(0)]],\n"
+        @"                          device atomic_uint *cnt [[buffer(1)]],\n"
+        @"                          uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    bool ch = false, nf = false, nb = false;\n"
+        @"    if (gid.x < a.bw && gid.y < a.bh) {\n"
+        @"        uint2 hi = uint2(fin.get_width() - 1u, fin.get_height() - 1u);\n"
+        @"        float dfp = 0.0f, dgf = 0.0f, dgp = 0.0f;\n"
+        @"        for (uint y = 0u; y < 4u; y++)\n"
+        @"            for (uint x = 0u; x < 4u; x++) {\n"
+        @"                uint2 p = min(gid * 4u + uint2(x, y), hi);\n"
+        @"                float3 g = gen.read(p).rgb, f = fin.read(p).rgb, q = prev.read(p).rgb;\n"
+        @"                dfp = max(dfp, maxc(fabs(f - q)));\n"
+        @"                dgf = max(dgf, maxc(fabs(g - f)));\n"
+        @"                dgp = max(dgp, maxc(fabs(g - q)));\n"
+        @"            }\n"
+        @"        ch = dfp > a.eps;\n"
+        @"        nf = dgf > a.eps;\n"
+        @"        nb = nf && dgp > a.eps;\n"
+        @"    }\n"
+        @"    uint n0 = simd_sum(ch ? 1u : 0u), n1 = simd_sum(nf ? 1u : 0u), n2 = simd_sum(nb ? 1u : 0u);\n"
+        @"    if (simd_is_first()) {\n"
+        @"        if (n0) atomic_fetch_add_explicit(&cnt[0], n0, memory_order_relaxed);\n"
+        @"        if (n1) atomic_fetch_add_explicit(&cnt[1], n1, memory_order_relaxed);\n"
+        @"        if (n2) atomic_fetch_add_explicit(&cnt[2], n2, memory_order_relaxed);\n"
+        @"    }\n"
+        @"}\n"
         @"struct FgMaskArgs { uint soft; uint pad0; uint pad1; uint pad2; };\n"
         @"vertex float4 fg_mask_vertex(uint vid [[vertex_id]]) {\n"
         @"    float2 p = float2((vid << 1) & 2, vid & 2);\n"
@@ -438,6 +511,10 @@ static int fg_auto_lib(void)
     fg_ui_zero_pso = uz ? [device newComputePipelineStateWithFunction:uz error:&err] : nil;
     id<MTLFunction> us = lib ? [lib newFunctionWithName:@"fg_ui_static"] : nil;
     fg_ui_static_pso = us ? [device newComputePipelineStateWithFunction:us error:&err] : nil;
+    id<MTLFunction> ubt = lib ? [lib newFunctionWithName:@"fg_ui_between"] : nil;
+    fg_ui_between_pso = ubt ? [device newComputePipelineStateWithFunction:ubt error:&err] : nil;
+    fg_btw_cnt = [device newBufferWithLength:sizeof(uint32_t) * 4 * FG_BTW_SLOTS
+                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     fg_mask_vs = lib ? [lib newFunctionWithName:@"fg_mask_vertex"] : nil;
     fg_mask_fs = lib ? [lib newFunctionWithName:@"fg_mask_fragment"] : nil;
     fg_cal_buf = [device newBufferWithLength:sizeof(float) * 8 * FG_CAL_GW * FG_CAL_GH * FG_CAL_SLOTS
@@ -450,7 +527,7 @@ static int fg_auto_lib(void)
                                        options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
     if (!fg_cal_pso || !fg_zm_pso || !fg_mask_vs || !fg_mask_fs || !fg_cal_buf || !fg_mask_cnt
         || !fg_ui_detect_pso || !fg_ui_bars_pso || !fg_ui_hold_pso || !fg_ui_zero_pso || !fg_ui_static_pso
-        || !fg_ui_lit || !fg_ui_barbuf) {
+        || !fg_ui_between_pso || !fg_btw_cnt || !fg_ui_lit || !fg_ui_barbuf) {
         fg_auto_lib_failed = 1;
         fprintf(stderr, "macbox_metal: fg auto: helper shaders failed: %s\n", err.localizedDescription.UTF8String ?: "?");
         return 0;
@@ -459,6 +536,7 @@ static int fg_auto_lib(void)
     make_resident(fg_mask_cnt);
     make_resident(fg_ui_lit);
     make_resident(fg_ui_barbuf);
+    make_resident(fg_btw_cnt);
     // Bound directly, but keep the residency sets clean for the present()
     // paths that call this after their own commit.
     commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
@@ -727,12 +805,12 @@ static int fg_zm_encode(id<MTLCommandBuffer> cb, id<MTLTexture> prev, id<MTLText
     [c updateFence:fence];
     [c endEncoding];
     fg_ui_armed = still;
-    if (seq == 1 || seq % 600 == 0) {
+    if (seq == 1 || seq % fg_ui_log_every() == 0) {
         id<MTLBuffer> cntb = fg_mask_cnt;
         double blocks = (double)bw * (double)bh;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             static _Atomic int lines;
-            if (done.status != MTLCommandBufferStatusCompleted || atomic_fetch_add(&lines, 1) >= 64) return;
+            if (done.status != MTLCommandBufferStatusCompleted || atomic_fetch_add(&lines, 1) >= fg_ui_log_cap()) return;
             const uint32_t *n = (const uint32_t *)cntb.contents + slot * FG_UI_CNT;
             fprintf(stderr, "macbox_metal: fg auto: ui zero-motion: still UI in a moving scene %.2f%%, masked %.1f%% "
                     "(still=%d dilate=%d px hold=%d frames, masked frame %llu)\n",
@@ -743,17 +821,64 @@ static int fg_zm_encode(id<MTLCommandBuffer> cb, id<MTLTexture> prev, id<MTLText
     return 1;
 }
 
-// `MACBOX_FG_AUTO_UI_PRE`: 0 after, 1 before (default), -1 auto.
+// `MACBOX_FG_AUTO_UI_PRE`: 0 after, 1 before, -1 auto, -2 pass (default).
 static int fg_pre_forced(void)
 {
-    static int m = -2;
-    if (m == -2) {
+    static int m = -3;
+    if (m == -3) {
         const char *e = getenv("MACBOX_FG_AUTO_UI_PRE");
-        m = 1;
+        m = -2;
         if (e && !strcasecmp(e, "after")) m = 0;
+        else if (e && !strcasecmp(e, "before")) m = 1;
         else if (e && !strcasecmp(e, "auto")) m = -1;
     }
     return m;
+}
+
+static int fg_pre_track_at(uintptr_t src, int add)
+{
+    for (int i = 0; i < FG_PRE_TRACK; i++)
+        if (fg_pre_track[i].used && fg_pre_track[i].src == src) return i;
+    if (!add) return -1;
+    static int next;
+    int at = -1;
+    for (int i = 0; i < FG_PRE_TRACK && at < 0; i++)
+        if (!fg_pre_track[i].used) at = i;
+    if (at < 0) at = next++ % FG_PRE_TRACK;
+    fg_pre_track[at].src = src;
+    fg_pre_track[at].used = 1;
+    fg_pre_track[at].passes = 0;
+    fg_pre_track[at].first_draws = 0;
+    return at;
+}
+
+// A `K_FG_PREUI` mark, in the order the passes run: a render pass into
+// presented texture `src` (0: one found by shape) begins (`before`) or ended
+// with `draws` draws. Returns the pre-UI copy to take of the texture now: 1
+// "before", 0 "after", -1 none (the pass is not the first since the
+// texture's last present, or `MACBOX_FG_AUTO_UI_PRE` does not want that copy).
+static int fg_preui_mark(uintptr_t src, int before, uint32_t draws)
+{
+    int at = fg_pre_track_at(src, 1);
+    int first = fg_pre_track[at].passes == 0;
+    if (!before) {
+        if (draws == 0) return -1;
+        fg_pre_track[at].passes++;
+        if (first) fg_pre_track[at].first_draws = draws;
+    }
+    if (!first) return -1;
+    int pi = before ? 1 : 0, mode = fg_pre_forced();
+    if (mode >= 0 && pi != mode) return -1;
+    if (mode == -2 && pi != fg_pre_pass_use) return -1;
+    return pi;
+}
+
+// The mark's copy `pi` of `ptex` was encoded (`by_shape`: pairs with any
+// presented texture).
+static void fg_preui_copied(int pi, id<MTLTexture> ptex, int by_shape)
+{
+    fg_preui_valid[pi] = 1;
+    fg_preui_src[pi] = by_shape ? 0 : (uintptr_t)(__bridge void *)ptex;
 }
 
 // The pre-UI copy to interpolate for presented texture `src`: 0 none, 1 the
@@ -769,17 +894,56 @@ static int fg_preui_pick(id<MTLTexture> src, int *alt)
             && fg_preui_h[i] == (u64)src.height && fg_preui_fmt[i] == (u64)src.pixelFormat
             && (fg_preui_src[i] == 0 || fg_preui_src[i] == (uintptr_t)(__bridge void *)src);
     int forced = fg_pre_forced();
+    fg_pre_picks++;
+    if (forced == -2) {
+        // By the passes that ran into `src` since its last present: a first
+        // pass with one draw and more passes after it is a full-screen
+        // resolve of the scene followed by UI, so the scene is what it left.
+        int at = fg_pre_track_at((uintptr_t)(__bridge void *)src, 0);
+        if (at < 0 || !fg_pre_track[at].passes) at = fg_pre_track_at(0, 0);
+        uint32_t n = at >= 0 ? fg_pre_track[at].passes : 0, d1 = at >= 0 ? fg_pre_track[at].first_draws : 0;
+        if (!n) return 0;
+        int want = (n >= 2 && d1 == 1) ? 0 : 1;
+        if (want != fg_pre_pass_use || !fg_pre_last_hit) {
+            static int said;
+            if (said < 32 && (want != fg_pre_pass_use || !said)) {
+                said++;
+                fprintf(stderr, "macbox_metal: fg auto: ui pre-ui image is the presented texture %s its first pass (%u passes since its last present, "
+                        "the first with %u draws; MACBOX_FG_AUTO_UI_PRE=pass)\n", fg_pre_names[want], n, d1);
+            }
+        }
+        if (want != fg_pre_pass_use) {
+            // The copy taken was the other one: none for this frame.
+            fg_pre_pass_use = want;
+            return 0;
+        }
+        if (!ok[want]) return 0;
+        fg_pre_last_hit = fg_pre_picks;
+        return want + 1;
+    }
     int want = forced >= 0 ? forced : atomic_load_explicit(&fg_pre_use, memory_order_relaxed);
     int use = ok[want] ? want : (ok[1 - want] ? 1 - want : -1);
     if (use < 0) return 0;
     if (ok[1 - use]) *alt = 1 - use;
+    fg_pre_last_hit = fg_pre_picks;
     return use + 1;
 }
 
+// `MACBOX_FG_AUTO_UI=mask`, a frame `fg_preui_pick` found no pre-UI image
+// for: whether one was found recently. Then the title draws UI into the
+// presented image, and this frame's final image must not be interpolated.
+static int fg_preui_stale(void)
+{
+    return fg_pre_last_hit && fg_pre_picks - fg_pre_last_hit < FG_PRE_RECENT;
+}
+
+// After a present: the copies are used up, and the next pass into a
+// presented texture is its first.
 static void fg_preui_clear(void)
 {
     fg_preui_valid[0] = 0;
     fg_preui_valid[1] = 0;
+    for (int i = 0; i < FG_PRE_TRACK; i++) fg_pre_track[i].used = 0;
 }
 
 // `MACBOX_FG_AUTO_UI_PRE=auto`: a measured mask, the share of blocks that
@@ -894,7 +1058,7 @@ static int fg_ui_prepare(id<MTLCommandBuffer> cb, id<MTLTexture> fin, id<MTLText
     double blocks = (double)bw * (double)bh;
     float eps = fg_ui_eps();
     u64 missing = fg_preui_missing;
-    int say = seq == 1 || seq % 600 == 0, has_alt = alt != nil, k = kind - 1;
+    int say = seq == 1 || seq % fg_ui_log_every() == 0, has_alt = alt != nil, k = kind - 1;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status != MTLCommandBufferStatusCompleted) return;
         const uint32_t *n = (const uint32_t *)cntb.contents + slot * FG_UI_CNT;
@@ -920,7 +1084,7 @@ static int fg_ui_prepare(id<MTLCommandBuffer> cb, id<MTLTexture> fin, id<MTLText
                         px[0], px[1], px[2], px[3], (unsigned long long)seq);
         }
         static _Atomic int lines;
-        if (!say || atomic_fetch_add(&lines, 1) >= 64) return;
+        if (!say || atomic_fetch_add(&lines, 1) >= fg_ui_log_cap()) return;
         char o[48] = "not copied";
         if (has_alt) snprintf(o, sizeof(o), "%.1f%%", other * 100.0);
         fprintf(stderr, "macbox_metal: fg auto: ui mask coverage %.1f%% with the copy %s the first pass (%s: %s), masked %.1f%% "
@@ -957,5 +1121,48 @@ static int fg_ui_composite(id<MTLCommandBuffer> cb, id<MTLTexture> interp, id<MT
     [r updateFence:fence afterStages:MTLRenderStageFragment];
     [r endEncoding];
     return 1;
+}
+
+// `MACBOX_FG_AUTO=1`, now and then (`MACBOX_FG_AUTO_UI_LOG`): how much of
+// generated frame `gen` is generated. On 4x4-pixel blocks, against the
+// newest real frame's final image `fin` and the previous real image `prev`
+// (the interpolator's, so a pre-UI one in `mask` mode): the share where the
+// two real images differ, where `gen` differs from `fin` (0 when the
+// generated frame is the real one again), and where it differs from both.
+// `reset`: the interpolator was told to reset its history for this frame.
+static void fg_ui_between(id<MTLCommandBuffer> cb, id<MTLTexture> gen, id<MTLTexture> fin, id<MTLTexture> prev, int reset)
+{
+    u64 seq = ++fg_btw_seq;
+    if (seq != 1 && seq % fg_ui_log_every() != 0) return;
+    if (!gen || !fin || !prev || gen.width != fin.width || gen.height != fin.height || prev.width != fin.width
+        || prev.height != fin.height || !fg_auto_lib())
+        return;
+    if (!(gen.usage & fin.usage & prev.usage & MTLTextureUsageShaderRead)) return;
+    NSUInteger bw = (fin.width + 3) / 4, bh = (fin.height + 3) / 4;
+    uint32_t slot = (uint32_t)(seq % FG_BTW_SLOTS);
+    memset((uint32_t *)fg_btw_cnt.contents + slot * 4, 0, sizeof(uint32_t) * 4);
+    struct { float eps; uint32_t bw, bh, pad; } args = { fg_ui_eps(), (uint32_t)bw, (uint32_t)bh, 0 };
+    id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c waitForFence:fence];
+    [c setComputePipelineState:fg_ui_between_pso];
+    [c setTexture:gen atIndex:0];
+    [c setTexture:fin atIndex:1];
+    [c setTexture:prev atIndex:2];
+    [c setBytes:&args length:sizeof(args) atIndex:0];
+    [c setBuffer:fg_btw_cnt offset:sizeof(uint32_t) * 4 * slot atIndex:1];
+    [c dispatchThreadgroups:MTLSizeMake((bw + 15) / 16, (bh + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [c updateFence:fence];
+    [c endEncoding];
+    id<MTLBuffer> cntb = fg_btw_cnt;
+    double blocks = (double)bw * (double)bh;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        static _Atomic int lines;
+        if (done.status != MTLCommandBufferStatusCompleted || atomic_fetch_add(&lines, 1) >= fg_ui_log_cap()) return;
+        const uint32_t *n = (const uint32_t *)cntb.contents + slot * 4;
+        fprintf(stderr, "macbox_metal: fg auto: ui generated frame %llu: the real frames differ in %.1f%% of blocks, the generated one "
+                "differs from the newest real frame in %.1f%%, from both in %.1f%% (eps=%.3f, history reset=%d)\n",
+                (unsigned long long)seq, (double)n[0] / blocks * 100.0, (double)n[1] / blocks * 100.0,
+                (double)n[2] / blocks * 100.0, fg_ui_eps(), reset);
+    }];
 }
 OBJC

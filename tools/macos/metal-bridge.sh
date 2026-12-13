@@ -4441,7 +4441,9 @@ static NTSTATUS present(void *p)
                         int ui_mode = fg_snap_auto ? fg_ui_mode() : 1;
                         int fg_alt = -1;
                         int cur_kind = ui_mode == 0 ? fg_preui_pick(asrc, &fg_alt) : 0;
-                        prev_matches = prev_matches && fg_prev_kind == cur_kind;
+                        // No pre-UI image where there was one lately: the real frame.
+                        prev_matches = prev_matches && fg_prev_kind == cur_kind
+                            && !(ui_mode == 0 && !cur_kind && fg_preui_stale());
                         if (prev_matches) {
                             int slot = (int)(fg_async_seq & 1ull);
                             NSMutableArray *fg_retain = [NSMutableArray new];
@@ -4593,6 +4595,7 @@ static NTSTATUS present(void *p)
 
                                 // `zero-motion`: the real frame's pixels over still UI.
                                 if (zm_c && comp_c && fg_ui_composite(cb_interp, out_c, cur_c, comp_c)) shown_c = comp_c;
+                                if (fg_snap_auto) fg_ui_between(cb_interp, shown_c, fin_c ? fin_c : cur_c, fg_prev_color, fg.shouldResetHistory ? 1 : 0);
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
@@ -4773,7 +4776,8 @@ static NTSTATUS present(void *p)
                             && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                             && fg_prev_fmt == (u64)src.pixelFormat
                             && (fg_prev_usage & (u64)col_u) == (u64)col_u
-                            && fg_prev_kind == cur_kind;
+                            && fg_prev_kind == cur_kind
+                            && !(ui_mode == 0 && !cur_kind && fg_preui_stale());
                         if (!prev_matches || !drawable_interp) {
                             if (prev_matches && fg_snap_auto && atomic_load_explicit(&fg_snap_cal, memory_order_relaxed)) {
                                 fg_cal_cur = cur_src;
@@ -4899,6 +4903,7 @@ static NTSTATUS present(void *p)
                                         out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
                                     if (comp_c && fg_ui_composite(cb_interp, out_c, cur_c, comp_c)) shown_c = comp_c;
                                 }
+                                if (fg_snap_auto) fg_ui_between(cb_interp, shown_c, cur_kind ? src : cur_c, fg_prev_color, fg.shouldResetHistory ? 1 : 0);
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
@@ -6993,7 +6998,7 @@ enum {
     K_FG_SNAPSHOT = 30, // depth, motion, width | height << 32, mv scale x|y, near|far, fov|dt (float bits),
                      // flags (bit0 depth reversed, bit1 reset, bit2 unorm motion); MACBOX_FG_AUTO=1
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
-    K_FG_PREUI = 35, // texture, width | height << 32, flags (1 before the pass, 2 by shape); MACBOX_FG_AUTO_UI=mask
+    K_FG_PREUI = 35, // texture, width | height << 32, flags (1 before the pass, 2 by shape) | draws << 32; MACBOX_FG_AUTO_UI=mask
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_DETILE_UPLOAD = 32, // src_buf, src_off, dst_tex, packed_meta, pitch_blocks, tail_x|tail_y, elem_w|elem_h, row_start, dst_row_bytes, ox, oy, sw, sh
