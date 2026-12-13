@@ -690,4 +690,70 @@ fn agx_fast_valu_collapses_minmax_interval_clamps_and_legacy_mul() {
         agx2_rsq.shape.instructions, agx1_rsq.shape.instructions,
         "agx_fast_valu=2 must preserve 0*Inf guard on rsqrt consumer"
     );
+
+    // 3. `v_min3_f32` with dynamic operands must NOT inherit non-negative/finite
+    //    bounds from an interned `0.0` scratch value, or downstream `sqrt` +
+    //    `v_med3_f32` would drop its NaN-to-least guard.
+    //    v_min3_f32 v3, v1, v2, 1.0  (VOP3 opcode 0x351)
+    //    v_sqrt_f32 v3, v3           (VOP1 opcode 0x33)
+    //    v_med3_f32 v3, v3, 1.0, 0.0 (VOP3 opcode 0x354)
+    //    v_add_f32  v0, v3, 0.0
+    let vop3 = |op: u32, d: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [0xD400_0000 | (op << 16) | d, (s0 & 0x1FF) | ((s1 & 0x1FF) << 9) | ((s2 & 0x1FF) << 18)]
+    };
+    let [min3_0, min3_1] = vop3(0x151, 3, vg(1), vg(2), ONE);
+    let [med3_0, med3_1] = vop3(0x157, 3, vg(3), ONE, ZERO);
+    let min3_sqrt_med3 = [
+        min3_0,
+        min3_1,
+        vop1(0x33, 3, vg(3)),
+        med3_0,
+        med3_1,
+        vop2(0x03, 0, ZERO, 3),
+    ];
+    // Compare against a genuinely non-negative finite `max(0, min(1, v1))` -> `sqrt`
+    // -> `med3` where dropping the NaN guard IS valid: `min3(v1, v2, 1.0)` can be
+    // negative, so its `med3` must retain the extra NaN-to-least guard instructions.
+    let [med3_fin_0, med3_fin_1] = vop3(0x157, 3, vg(3), ONE, ZERO);
+    let clamp_sqrt_med3 = [
+        vop2(V_MAX_F32, 3, ZERO, 1),
+        vop2(V_MIN_F32, 3, ONE, 3),
+        vop1(0x33, 3, vg(3)),
+        med3_fin_0,
+        med3_fin_1,
+        vop2(0x03, 0, ZERO, 3),
+    ];
+    let agx1_min3 = lowered(&min3_sqrt_med3, agx1);
+    let agx1_clamp = lowered(&clamp_sqrt_med3, agx1);
+    assert!(
+        agx1_min3.shape.instructions > agx1_clamp.shape.instructions,
+        "v_min3_f32 -> sqrt -> v_med3_f32 must keep NaN guard under agx_fast_valu=1 (min3={} vs clamped={})",
+        agx1_min3.shape.instructions,
+        agx1_clamp.shape.instructions,
+    );
+
+    // 4. `v_mul_legacy_f32` feeding `v_mul_f32` then `v_rcp_f32` must preserve
+    //    the `+0.0` zero override so `-0.0` cannot flip `1 / x` to `-Inf`,
+    //    whereas feeding `v_mul_f32` -> `v_exp_f32` (`0x25`, sign-of-zero insensitive)
+    //    may drop the `+0.0` override.
+    let legacy_mul_to_rcp = [
+        CVT_V2_V1,                               // v2 = f32(u32(v1)) (finite, non-neg, can be 0)
+        vop2(V_MUL_LEGACY_F32, 3, MINUS_ONE, 2), // v3 = mul_legacy(-1.0, v2)
+        vop2(0x08, 3, 244, 3),                   // v3 = v_mul_f32(2.0, v3)
+        vop1(0x2A, 0, vg(3)),                    // v0 = v_rcp_f32(v3)
+    ];
+    let legacy_mul_to_exp = [
+        CVT_V2_V1,
+        vop2(V_MUL_LEGACY_F32, 3, MINUS_ONE, 2),
+        vop2(0x08, 3, 244, 3),
+        vop1(0x25, 0, vg(3)), // v0 = v_exp_f32(v3)
+    ];
+    let rcp_with_agx = lowered(&legacy_mul_to_rcp, agx1);
+    let exp_with_agx = lowered(&legacy_mul_to_exp, agx1);
+    assert!(
+        rcp_with_agx.shape.instructions > exp_with_agx.shape.instructions,
+        "mul_legacy -> v_mul_f32 -> v_rcp_f32 must keep +0.0 sign-of-zero guard (rcp={} vs exp={})",
+        rcp_with_agx.shape.instructions,
+        exp_with_agx.shape.instructions,
+    );
 }

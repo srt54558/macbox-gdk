@@ -170,22 +170,34 @@ impl Lower<'_> {
         let nodes = match self.descriptors.get(&((b, i), false)).copied() {
             Some(src) if matches!(src, Source::Built { .. }) => {
                 let (k, dynamic) = self.built_offset(src)?;
-                let three = self.s.m.i32(3);
-                let mut at = self.s.m.bin(c, Bin::Shl, lo, three);
-                let k = self.s.m.i32(k);
-                at = self.s.m.bin(c, Bin::Add, at, k);
-                if let Some(d) = dynamic {
-                    at = self.s.m.bin(c, Bin::Add, at, d);
-                }
                 match self.root_address(src) {
                     Some((root_lo, root_hi)) => {
                         self.s.flags |= super::flags::INT64;
                         let base = wide64(self, root_lo, root_hi);
                         let zero = self.s.m.i32(0);
-                        let at = wide64(self, at, zero);
-                        Nodes::Raw(self.s.m.bin(c, Bin::Add, base, at))
+                        let ptr = wide64(self, lo, node_hi.unwrap_or(zero));
+                        let k3 = self.s.m.int_const(i64t, 3);
+                        let mut off = self.s.m.bin(c, Bin::Shl, ptr, k3);
+                        if k != 0 {
+                            let k64 = self.s.m.int_const(i64t, i64::from(k));
+                            off = self.s.m.bin(c, Bin::Add, off, k64);
+                        }
+                        if let Some(d) = dynamic {
+                            let d64 = wide64(self, d, zero);
+                            off = self.s.m.bin(c, Bin::Add, off, d64);
+                        }
+                        Nodes::Raw(self.s.m.bin(c, Bin::Add, base, off))
                     }
-                    None => Nodes::Buffer(self.handle((b, i), src, false, (11, 0))?, at),
+                    None => {
+                        let three = self.s.m.i32(3);
+                        let mut at = self.s.m.bin(c, Bin::Shl, lo, three);
+                        let k = self.s.m.i32(k);
+                        at = self.s.m.bin(c, Bin::Add, at, k);
+                        if let Some(d) = dynamic {
+                            at = self.s.m.bin(c, Bin::Add, at, d);
+                        }
+                        Nodes::Buffer(self.handle((b, i), src, false, (11, 0))?, at)
+                    }
                 }
             }
             Some(_) => return Err("a BVH descriptor"),
@@ -400,6 +412,27 @@ impl Lower<'_> {
         let fast = self.x.mac.fast_math;
         let inv_pos: [V; 3] =
             std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero));
+        // Reject NaN ray origins or inverse directions up front so the fast
+        // IEEE FMax/FMin slab path never turns an invalid ray into a hit while
+        // still accepting finite/infinite reciprocals (`dir == +-0.0`).
+        let ray_valid = if fast {
+            let mut ok = self.s.m.cmp(c, pred::OEQ, ray.origin[0], ray.origin[0]);
+            for &v in [
+                ray.origin[1],
+                ray.origin[2],
+                ray.inv[0],
+                ray.inv[1],
+                ray.inv[2],
+            ]
+            .iter()
+            {
+                let ord = self.s.m.cmp(c, pred::OEQ, v, v);
+                ok = self.s.m.bin(c, Bin::And, ok, ord);
+            }
+            Some(ok)
+        } else {
+            None
+        };
         let b16 = self.s.m.new_block();
         let b32 = self.s.m.new_block();
         let merge = self.s.m.new_block();
@@ -456,6 +489,10 @@ impl Lower<'_> {
                     let vz = l.s.m.cmp(blk, pred::OLE, b[2], b[5]);
                     let vxy = l.s.m.bin(blk, Bin::And, vx, vy);
                     let valid = l.s.m.bin(blk, Bin::And, vxy, vz);
+                    let valid = match ray_valid {
+                        Some(rv) => l.s.m.bin(blk, Bin::And, valid, rv),
+                        None => valid,
+                    };
                     let hit = l.s.m.bin(blk, Bin::And, hit, valid);
                     ch[i] = l.s.m.select(blk, hit, w[i], none);
                     ky[i] = near;
@@ -648,15 +685,17 @@ impl Lower<'_> {
         };
         let [a, b, cc] = p.map(|v| sheared(self, v));
         let edge = |l: &mut Self, p: [V; 3], q: [V; 3]| {
-            if fast {
-                let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
-                let nn = l.s.m.bin(c, Bin::Sub, neg_zero, n);
-                l.fmad(p[0], q[1], nn)
-            } else {
-                let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
-                let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
-                l.s.m.bin(c, Bin::Sub, m, n)
-            }
+            // Watertight shared-edge antisymmetry requires two independently
+            // rounded products and subtraction (fusing one product into FMad
+            // breaks edge(p, q) == -edge(q, p) on shared diagonals and lets
+            // zero-area triangles pass all three edge tests).
+            let m = l.s.m.bin(c, Bin::Mul, p[0], q[1]);
+            let n = l.s.m.bin(c, Bin::Mul, p[1], q[0]);
+            let e = l.s.m.bin(c, Bin::Sub, m, n);
+            l.s.m.mark_strict_fp(m);
+            l.s.m.mark_strict_fp(n);
+            l.s.m.mark_strict_fp(e);
+            e
         };
         let u = edge(self, cc, b);
         let v = edge(self, a, cc);

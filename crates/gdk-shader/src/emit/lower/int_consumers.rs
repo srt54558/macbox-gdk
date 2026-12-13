@@ -31,42 +31,108 @@ impl ValueReaders {
         let Some(sites) = self.insts.get(&val) else {
             return false;
         };
-        !sites.is_empty()
-            && sites.iter().all(|&(ub, ui)| {
-                let u = &p.blocks[ub].insts[ui];
-                matches!(u.fields, Fields::Valu(_))
-                    && matches!(
+        if sites.is_empty() {
+            return false;
+        }
+        let is_float_only = |u: &Inst| {
+            matches!(u.fields, Fields::Valu(_))
+                && matches!(
+                    u.name(),
+                    "v_add_f32"
+                        | "v_sub_f32"
+                        | "v_subrev_f32"
+                        | "v_mul_f32"
+                        | "v_fma_f32"
+                        | "v_fmaak_f32"
+                        | "v_fmamk_f32"
+                        | "v_fmac_f32"
+                        | "v_mad_f32"
+                        | "v_madak_f32"
+                        | "v_madmk_f32"
+                        | "v_mac_f32"
+                        | "v_max_f32"
+                        | "v_min_f32"
+                        | "v_max3_f32"
+                        | "v_min3_f32"
+                        | "v_med3_f32"
+                        | "v_exp_f32"
+                        | "v_sin_f32"
+                        | "v_cos_f32"
+                        | "v_floor_f32"
+                        | "v_ceil_f32"
+                        | "v_trunc_f32"
+                        | "v_rndne_f32"
+                        | "v_fract_f32"
+                        | "v_mul_legacy_f32"
+                        | "v_mad_legacy_f32"
+                        | "v_mac_legacy_f32"
+                )
+        };
+        if !sites.iter().all(|&(ub, ui)| is_float_only(&p.blocks[ub].insts[ui])) {
+            return false;
+        }
+        // Check transitively that a signed zero cannot flow through sign-preserving
+        // float ops (such as `v_mul_f32`) into a sign-of-zero-sensitive op
+        // (`v_rcp_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_log_f32`, `v_div_*`).
+        let mut seen = HashSet::new();
+        let mut stack: Vec<(Value, u8)> = Vec::new();
+        for &(ub, ui) in sites {
+            let u = &p.blocks[ub].insts[ui];
+            if !matches!(
+                u.name(),
+                "v_exp_f32"
+                    | "v_cos_f32"
+                    | "v_fract_f32"
+                    | "v_mul_legacy_f32"
+                    | "v_mad_legacy_f32"
+                    | "v_mac_legacy_f32"
+            ) {
+                for &(_, out) in &u.writes {
+                    if seen.insert(out) {
+                        stack.push((out, 0));
+                    }
+                }
+            }
+        }
+        while let Some((v, depth)) = stack.pop() {
+            if depth >= 8 {
+                return false;
+            }
+            if let Some(next_sites) = self.insts.get(&v) {
+                for &(ub, ui) in next_sites {
+                    let u = &p.blocks[ub].insts[ui];
+                    if matches!(
                         u.name(),
-                        "v_add_f32"
-                            | "v_sub_f32"
-                            | "v_subrev_f32"
-                            | "v_mul_f32"
-                            | "v_fma_f32"
-                            | "v_fmaak_f32"
-                            | "v_fmamk_f32"
-                            | "v_fmac_f32"
-                            | "v_mad_f32"
-                            | "v_madak_f32"
-                            | "v_madmk_f32"
-                            | "v_mac_f32"
-                            | "v_max_f32"
-                            | "v_min_f32"
-                            | "v_max3_f32"
-                            | "v_min3_f32"
-                            | "v_med3_f32"
-                            | "v_exp_f32"
-                            | "v_sin_f32"
-                            | "v_cos_f32"
-                            | "v_floor_f32"
-                            | "v_ceil_f32"
-                            | "v_trunc_f32"
-                            | "v_rndne_f32"
-                            | "v_fract_f32"
-                            | "v_mul_legacy_f32"
-                            | "v_mad_legacy_f32"
-                            | "v_mac_legacy_f32"
-                    )
-            })
+                        "v_rcp_f32"
+                            | "v_rsq_f32"
+                            | "v_sqrt_f32"
+                            | "v_log_f32"
+                            | "v_div_scale_f32"
+                            | "v_div_fixup_f32"
+                    ) {
+                        return false;
+                    }
+                    if is_float_only(u)
+                        && !matches!(
+                            u.name(),
+                            "v_exp_f32"
+                                | "v_cos_f32"
+                                | "v_fract_f32"
+                                | "v_mul_legacy_f32"
+                                | "v_mad_legacy_f32"
+                                | "v_mac_legacy_f32"
+                        )
+                    {
+                        for &(_, out) in &u.writes {
+                            if seen.insert(out) {
+                                stack.push((out, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
