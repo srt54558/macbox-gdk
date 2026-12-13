@@ -1078,7 +1078,7 @@ impl Recording {
                     self.current.stream.fg_snapshot(s.depth, s.motion, s.size, s.mv_scale, s.camera, s.flags);
                 }
                 if let Some(u) = act.preui {
-                    self.current.stream.fg_preui(u.texture, u.size, u.flags);
+                    self.current.stream.fg_preui(u.texture, u.size, u.flags, u.draws);
                 }
             }
             self.reset_pass_state();
@@ -2565,12 +2565,12 @@ impl Recording {
         }
         self.sync_local_dirty_shadows(true);
         self.flush_compute_wave();
-        // `MACBOX_FG_AUTO=1`: the presented texture as it is before its first
-        // render pass since the last present (after the compute work above).
+        // `MACBOX_FG_AUTO=1`: a mark before a render pass into a presented
+        // texture (after the compute work above).
         if fg_on
             && let Some(u) = crate::fg_auto::pass_begins(&fg_colors)
         {
-            self.current.stream.fg_preui(u.texture, u.size, u.flags);
+            self.current.stream.fg_preui(u.texture, u.size, u.flags, u.draws);
         }
         self.current.stream.pass(
             colors,

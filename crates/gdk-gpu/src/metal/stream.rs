@@ -72,9 +72,10 @@ pub(crate) enum Kind {
     /// and motion targets for MetalFX Frame Interpolation, as
     /// [`Kind::TemporalUpscale`] does for the title's upscaler.
     FgSnapshot = 30,
-    /// `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask` (`crate::fg_auto`): copy
-    /// the presented texture as the pass that just ended left it, before the
-    /// title draws its UI into it, for frame interpolation without the UI.
+    /// `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask` (`crate::fg_auto`): a
+    /// render pass into a presented texture begins or ended; the bridge
+    /// copies the texture around the first such pass it runs since the
+    /// texture's last present, for frame interpolation without the UI.
     FgPreUi = 35,
     /// MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+):
     /// generates an intermediate frame from `prev_color` and `color` using
@@ -682,12 +683,18 @@ impl Stream {
         );
     }
 
-    /// Copies `texture` (a whole 2D texture of `size`) as a pre-UI image for
-    /// frame interpolation; `flags` are `crate::fg_auto::PREUI_*` (which of
-    /// the bridge's two copies, and whether to pair it with any presented
+    /// Marks a render pass into `texture` (a whole 2D texture of `size`, a
+    /// presented one) for frame interpolation's pre-UI image: before the
+    /// pass begins or after it ended with `draws` draws. The bridge copies
+    /// the texture here when the pass is the first it runs since the
+    /// texture's last present; `flags` are `crate::fg_auto::PREUI_*` (before
+    /// or after the pass, and whether to pair the copy with any presented
     /// texture).
-    pub(crate) fn fg_preui(&mut self, texture: Handle, size: [u32; 2], flags: u64) {
-        self.push(Kind::FgPreUi, &[texture, u64::from(size[0]) | (u64::from(size[1]) << 32), flags]);
+    pub(crate) fn fg_preui(&mut self, texture: Handle, size: [u32; 2], flags: u64, draws: u32) {
+        self.push(
+            Kind::FgPreUi,
+            &[texture, u64::from(size[0]) | (u64::from(size[1]) << 32), (flags & 0xffff_ffff) | (u64::from(draws) << 32)],
+        );
     }
 
     /// `ResolveSubresource`: resolves multisampled `src` (`src_level`, `src_slice`)
