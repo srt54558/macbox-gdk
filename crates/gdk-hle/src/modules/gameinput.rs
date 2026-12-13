@@ -421,11 +421,45 @@ struct DeviceInfo {
     capabilities: u32,
     supported_input: u32,
     rumble_motors: u32,
-    /// Counts and optional detail pointers.
-    rest: [u64; 26],
+    counts: [u32; 12],
+    /// Optional detail pointers through flightStickInfo.
+    before_gamepad: [u64; 12],
+    gamepad_info: Option<&'static GamepadLabels>,
+    after_gamepad: [u64; 7],
 }
 
 const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
+
+/// GameInputGamepadInfo in the v0 ABI. The labels describe the buttons
+/// without changing readings, device identity, or controller detection.
+#[repr(C)]
+struct GamepadLabels {
+    menu: i32,
+    view: i32,
+    face: [i32; 4],
+    dpad: [i32; 4],
+    shoulders: [i32; 2],
+    stick_clicks: [i32; 2],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<DeviceInfo>() == 320);
+    assert!(std::mem::offset_of!(DeviceInfo, gamepad_info) == 0x100);
+    assert!(std::mem::size_of::<GamepadLabels>() == 56);
+};
+
+fn pad_labels(mode: Option<&str>) -> Option<&'static GamepadLabels> {
+    static PS4: GamepadLabels = GamepadLabels {
+        menu: 103,                // Options
+        view: 100,                // View. The touchpad label requires GameInput v4.
+        face: [78, 79, 80, 81],   // Cross, Circle, Square, Triangle
+        dpad: [83, 84, 85, 86],   // Up, Down, Left, Right
+        shoulders: [112, 118],    // L1, R1
+        stick_clicks: [114, 120], // L3, R3
+    };
+    mode.filter(|m| m.eq_ignore_ascii_case("ps4")).map(|_| &PS4)
+}
 
 fn kind(index: usize) -> u32 {
     if index == KEYBOARD {
@@ -436,7 +470,8 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize, one_pad: bool) -> Device {
+    fn new(index: usize, one_pad: bool, labels: Option<&'static GamepadLabels>) -> Device {
+        let pad = index < PADS || one_pad && index == FALLBACK;
         let mut id = [0; 32];
         id[..6].copy_from_slice(b"macbox");
         id[31] = index as u8 + 1;
@@ -447,11 +482,8 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency.
             // macOS port: the one pad's too (`MACBOX_ONE_PAD`).
-            rumble_motors: if index < PADS || one_pad && index == FALLBACK {
-                0x3
-            } else {
-                0
-            },
+            rumble_motors: if pad { 0x3 } else { 0 },
+            gamepad_info: if pad { labels } else { None },
             ..Default::default()
         };
         Device {
@@ -614,12 +646,13 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        let labels = pad_labels(std::env::var("MACBOX_PAD_LABELS").ok().as_deref());
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(|index| Device::new(index, one_pad)),
+            devices: std::array::from_fn(|index| Device::new(index, one_pad, labels)),
             source: Mutex::new(source),
             one_pad,
             state: Mutex::new(State {
@@ -2004,6 +2037,33 @@ mod tests {
     use crate::HostPolicy;
     use gdk_loader::Provenance;
     use gdk_pe::ImportSymbol;
+
+    #[test]
+    fn ps4_labels_are_optional_and_only_describe_pads() {
+        for mode in [None, Some(""), Some("0"), Some("xbox")] {
+            let pad = Device::new(0, false, pad_labels(mode));
+            assert!(pad.info.gamepad_info.is_none());
+        }
+        let ps4 = pad_labels(Some("ps4"));
+        for (index, one_pad) in [(0, false), (PADS - 1, false), (FALLBACK, true)] {
+            let plain = Device::new(index, one_pad, None);
+            let pad = Device::new(index, one_pad, ps4);
+            // SAFETY: pad outlives this read of the public device interface.
+            let info = unsafe { &*device_info(&pad) };
+            assert_eq!(info.id, plain.info.id);
+            assert_eq!(info.rumble_motors, plain.info.rumble_motors);
+            assert_eq!(info.supported_input, plain.info.supported_input);
+            let labels = info.gamepad_info.unwrap();
+            assert_eq!((labels.menu, labels.view), (103, 100));
+            assert_eq!(labels.face, [78, 79, 80, 81]);
+            assert_eq!(labels.dpad, [83, 84, 85, 86]);
+            assert_eq!(labels.shoulders, [112, 118]);
+            assert_eq!(labels.stick_clicks, [114, 120]);
+        }
+        for (index, one_pad) in [(KEYBOARD, false), (KEYBOARD, true), (FALLBACK, false)] {
+            assert!(Device::new(index, one_pad, ps4).info.gamepad_info.is_none());
+        }
+    }
 
     #[test]
     fn scripted_keys_read_commas_new_lines_and_hold_times() {

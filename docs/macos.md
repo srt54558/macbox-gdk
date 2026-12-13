@@ -206,6 +206,25 @@ performance preset.
 
 ## Controllers & Keyboard/Mouse
 
+Set `MACBOX_PAD_GUIDE=1` for an Xbox-to-DualShock control guide on Metal.
+It appears for eight seconds after the first presentation. Press **F6**
+(**Fn+F6** on a media keyboard) to show or hide it. Set the value to
+`always` to leave the guide visible until dismissed. The guide is off
+by default. It leaves the original prompts and input mapping unchanged.
+
+Use `MACBOX_PAD_GUIDE=hud` to toggle the FPS counter and guide together
+with F6. Both follow the initial HUD visibility and the existing HUD
+shortcuts. For a clean start and a single stack in the upper right, set
+`MACBOX_FPS_HUD_CORNER=tr` and pass `--no-fps-hud` to `./macbox.sh run`.
+Run `sh tools/macos/tests/pad-guide.sh` for the headless macOS tests.
+
+Separately, `MACBOX_PAD_LABELS=ps4` reports DualShock face, shoulder, stick
+and Options labels to titles that read GameInput v0 gamepad metadata.
+It applies to all controller slots and the combined pad. Device identity
+and button values stay unchanged. Games with fixed Xbox artwork may ignore
+these labels. The v0 API has no dedicated trigger or touchpad labels.
+Run `cargo test -p gdk-hle --lib ps4_labels` to check the metadata.
+
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
 input and Core Haptics for rumble, including DualShock 4 controllers that
 expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
