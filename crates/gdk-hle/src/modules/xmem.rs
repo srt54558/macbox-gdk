@@ -925,16 +925,17 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 }
 
 /// Maximum pages per `MetalPhysicalHeap` chunk (`MACBOX_METAL_PHYS_CHUNK_MB`,
-/// default 32 MiB = 512 × 64 KiB pages; `0` disables chunking). Chunking lets
-/// lazy-resident physical heaps keep untouched pool pages and non-GPU slices
-/// out of Metal's wired residency set.
+/// default `0` = disabled; positive values split into N MiB chunks so
+/// lazy-resident physical heaps can keep untouched pool pages out of Metal's
+/// wired residency set). Defaulting to `0` avoids cross-chunk buffer/root-view
+/// splits that cause 30s+ submission stalls and kernel `?E` wedges (#278).
 fn phys_chunk_pages() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
     *PAGES.get_or_init(|| {
         let mb = std::env::var("MACBOX_METAL_PHYS_CHUNK_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32);
+            .unwrap_or(0);
         if mb == 0 {
             usize::MAX
         } else {

@@ -4182,9 +4182,11 @@ static void *ap_worker_main(void *unused)
                 pthread_mutex_unlock(&ap_lock);
                 continue;
             }
-            id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
-            id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
-            if (d_interp && d_real && ap_queue) {
+            // Acquire each drawable right before committing its command buffer
+            // instead of holding two drawables simultaneously from the 3-slot
+            // CAMetalLayer pool (#217).
+            id<CAMetalDrawable> d_interp = (layer && ap_queue) ? [layer nextDrawable] : nil;
+            if (d_interp && ap_queue) {
                 // 1) Interpolated frame
                 id<MTLTexture> itarget = d_interp.texture;
                 MTLViewport ivp;
@@ -4233,7 +4235,9 @@ static void *ap_worker_main(void *unused)
                 fgp_watch(d_interp, 1, 0.0);
                 [cb1 presentDrawable:d_interp];
                 [cb1 commit];
-
+            }
+            id<CAMetalDrawable> d_real = (layer && ap_queue && !gpu_dead()) ? [layer nextDrawable] : nil;
+            if (d_real && ap_queue) {
                 // 2) Paced real frame
                 id<MTLTexture> rtarget = d_real.texture;
                 MTLViewport rvp;

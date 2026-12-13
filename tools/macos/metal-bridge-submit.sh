@@ -82,7 +82,7 @@ static NTSTATUS submit(void *p)
         int locked = 1;
         if (gpu_dead()) {
             u64 dser = ++last_serial;
-            last_direct_serial = dser;
+            atomic_store_explicit(&last_direct_serial, dser, memory_order_release);
             mark_serial_done(dser);
             pthread_mutex_unlock(&submit_lock);
             a->serial = dser;
@@ -3893,11 +3893,10 @@ static NTSTATUS wait_serial(void *p)
             a->done = a->serial;
             return 0;
         }
-        pthread_mutex_lock(&submit_lock);
-        u64 d_target = a->serial < last_direct_serial ? a->serial : last_direct_serial;
-        u64 compute_at_wait = last_compute_serial;
+        u64 direct_at_wait = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
+        u64 compute_at_wait = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+        u64 d_target = a->serial < direct_at_wait ? a->serial : direct_at_wait;
         u64 c_target = a->serial < compute_at_wait ? a->serial : compute_at_wait;
-        pthread_mutex_unlock(&submit_lock);
         if (d_target > 0) {
             [event waitUntilSignaledValue:d_target timeoutMS:a->timeout_ms];
         }
