@@ -46,19 +46,6 @@ pub(crate) fn hw_rt_shaders_enabled() -> bool {
     })
 }
 
-pub(crate) fn hw_rt_all_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        hw_rt_shaders_enabled()
-            && (std::env::var("MACBOX_METAL_HW_RT_ALL")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                || std::env::var("MACBOX_METAL_HW_RT_CANDIDATES")
-                    .ok()
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
-    })
-}
-
 /// Skip bit-identical TLAS rebuilds when instances and BLAS epochs are unchanged
 /// (`MACBOX_METAL_RT_SKIP_STATIC_TLAS`, default ON; `=0` disables).
 fn skip_static_tlas_enabled() -> bool {
@@ -546,7 +533,13 @@ fn stamp_blas_staging(sig: u64, chunk_mask: u32) {
     }
 }
 
-fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8, usize)> {
+fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8, Option<usize>)> {
+    // A TLAS needs one contiguous descriptor array. A large scene must
+    // keep every slot, including holes before the last active instance.
+    if bytes > TLAS_STAGING_CHUNK_SIZE {
+        let buf = m.new_buffer_unzeroed(bytes)?;
+        return Some((buf.handle, 0, buf.cpu as *mut u8, None));
+    }
     let need = (bytes.max(64) + 15) & !15;
     let cell = RT_TLAS_STAGING.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
@@ -564,7 +557,8 @@ fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut 
             })
         }
     };
-    ring.alloc(need, |sig| m.rt_wait_tlas(sig))
+    let (handle, offset, ptr, chunk) = ring.alloc(need, |sig| m.rt_wait_tlas(sig))?;
+    Some((handle, offset, ptr, Some(chunk)))
 }
 
 fn stamp_tlas_staging(sig: u64, chunk_mask: u32) {
@@ -729,9 +723,8 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 
 pub extern "system" fn build(this: usize, list: usize, count: u32, descs: *const u8) {
     shadow_build_batch(count, descs, BATCHED_DESC_STRIDE);
-    if hw_rt_all_enabled() {
-        return;
-    }
+    // An all-sites request only applies to matched shaders. Unlisted,
+    // masked or unstructurable walks still read the original BVH.
     let orig = ORIG_BUILD.load(Ordering::Acquire);
     if orig != 0 {
         let f: extern "system" fn(usize, usize, u32, *const u8) =
@@ -787,7 +780,7 @@ fn copy_tlas_entry(
 pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     // Alias/register destination VA for both TLAS headers (with shared lease)
     // and compacted/copied BLASes.
-    if dest != 0 && source != 0 {
+    if dest != 0 && source != 0 && dest != source {
         let copied_tlas = {
             let mut tmap = tlas_map().lock().unwrap_or_else(|e| e.into_inner());
             copy_tlas_entry(&mut tmap, dest, source)
@@ -802,7 +795,7 @@ pub extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mo
                     .push(old_lease);
             }
         } else if let Some(hdr) = rt::lookup_tlas_header(source) {
-            rt::register_tlas_header(dest, hdr);
+            publish_unowned_tlas(dest, hdr);
         }
         let mut aliases = blas_alias().write().unwrap_or_else(|e| e.into_inner());
         let root = aliases.get(&source).copied().unwrap_or(source);
@@ -970,7 +963,13 @@ fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
     let staging_flush_limit = BLAS_STAGING_CHUNK_SIZE / 2;
     for i in 0..count as usize {
         let d = &unsafe { descs.add(i * stride).cast::<D3d12BuildDesc>().read_unaligned() };
-        if d.dest_va == 0 || d.inputs.num_descs == 0 {
+        if d.dest_va == 0 {
+            continue;
+        }
+        if d.inputs.num_descs == 0 {
+            if d.inputs.ty == 0 {
+                publish_empty_tlas(d.dest_va);
+            }
             continue;
         }
         match d.inputs.ty {
@@ -1001,6 +1000,46 @@ fn shadow_build_batch(count: u32, descs: *const u8, stride: usize) {
     flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_chunks);
 }
 
+/// The triangle count does not bound the index table. Each triangle
+/// references three entries relative to a block-specific 17-bit base.
+struct PackedIndices {
+    blocks: usize,
+    words: usize,
+    first: usize,
+    table: usize,
+}
+
+impl PackedIndices {
+    fn parse(header: &[u8]) -> Option<Self> {
+        let blocks = (u32::from_le_bytes(header.get(..4)?.try_into().ok()?) & 0x1ffff) as usize;
+        let words = u32::from_le_bytes(header.get(4..8)?.try_into().ok()?) as usize;
+        let first = 12 + blocks * 16;
+        let table = first.checked_add(words.checked_mul(4)?)?;
+        Some(Self { blocks, words, first, table })
+    }
+
+    fn corners(&self, src: &[u8], t: usize) -> Option<[usize; 3]> {
+        let word = |off: usize| Some(u32::from_le_bytes(src.get(off..off + 4)?.try_into().ok()?));
+        let tri = word(self.first + 4 * t)?;
+        let block = (tri >> 21) as usize;
+        if block >= self.blocks {
+            return None;
+        }
+        let rec = 12 + 16 * block;
+        let base = ((((word(rec)? >> 14) & 1) << 16) | (word(rec + 4)? & 0xffff)) as usize;
+        Some([0, 7, 14].map(|shift| base + ((tri >> shift) & 0x7f) as usize))
+    }
+
+    fn byte_len(&self, prefix: &[u8], triangles: usize) -> Option<usize> {
+        let mut entries = 0;
+        for t in 0..triangles.min(self.words) {
+            let [a, b, c] = self.corners(prefix, t)?;
+            entries = entries.max(a.max(b).max(c) + 1);
+        }
+        self.table.checked_add(entries * 2)
+    }
+}
+
 /// Decodes Xbox GDK packed index format 53 directly into `out` (`3 * triangles`
 /// `R16_UINT` entries). `swap` exchanges corners 0 and 2 (geometry stride bit 15).
 /// Any triangle referencing an index `>= vertex_count` is degenerated to
@@ -1012,58 +1051,28 @@ pub(crate) fn decode_format53_indices_into(
     swap: bool,
     out: &mut [u16],
 ) -> bool {
-    if src.len() < 12 || out.len() < triangles * 3 || vertex_count == 0 {
+    if src.len() < 12 || triangles > out.len() / 3 || vertex_count == 0 {
         return false;
     }
-    let u32_at = |off: usize| -> Option<u32> {
-        let bytes: [u8; 4] = src.get(off..off + 4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(bytes))
+    let Some(layout) = PackedIndices::parse(src) else { return false };
+    let index = |entry: usize| -> Option<u16> {
+        let off = layout.table.checked_add(2 * entry)?;
+        Some(u16::from_le_bytes(src.get(off..off.checked_add(2)?)?.try_into().ok()?))
     };
-    let u16_at = |off: usize| -> Option<u16> {
-        let bytes: [u8; 2] = src.get(off..off + 2)?.try_into().ok()?;
-        Some(u16::from_le_bytes(bytes))
-    };
-    let Some(w0) = u32_at(0) else { return false };
-    let Some(w1) = u32_at(4) else { return false };
-    let blocks = (w0 & 0x1FFFF) as usize;
-    let words = w1 as usize;
-    let Some(first) = blocks.checked_mul(16).and_then(|b| 12usize.checked_add(b)) else {
-        return false;
-    };
-    let Some(at) = words.checked_mul(4).and_then(|w| first.checked_add(w)) else {
-        return false;
-    };
-    let max_v = vertex_count.min(usize::from(u16::MAX) + 1);
-    for t in 0..triangles {
-        let dst = t * 3;
-        if t >= words {
-            out[dst] = 0;
-            out[dst + 1] = 0;
-            out[dst + 2] = 0;
+    for (t, dst) in out.chunks_exact_mut(3).take(triangles).enumerate() {
+        if t >= layout.words {
+            dst.fill(0);
             continue;
         }
-        let Some(tri) = u32_at(first + 4 * t) else { return false };
-        let blk = (tri >> 21) as usize;
-        let Some(rec0) = u32_at(12 + 16 * blk) else { return false };
-        let Some(rec1) = u32_at(16 + 16 * blk) else { return false };
-        let base = ((((rec0 >> 14) & 1) << 16) | (rec1 & 0xFFFF)) as usize;
-        let mut c0 = (tri & 0x7F) as usize;
-        let c1 = ((tri >> 7) & 0x7F) as usize;
-        let mut c2 = ((tri >> 14) & 0x7F) as usize;
-        if swap {
-            std::mem::swap(&mut c0, &mut c2);
-        }
-        let i0 = u16_at(at + 2 * (base + c0)).unwrap_or(0);
-        let i1 = u16_at(at + 2 * (base + c1)).unwrap_or(0);
-        let i2 = u16_at(at + 2 * (base + c2)).unwrap_or(0);
-        if usize::from(i0) < max_v && usize::from(i1) < max_v && usize::from(i2) < max_v {
-            out[dst] = i0;
-            out[dst + 1] = i1;
-            out[dst + 2] = i2;
+        let Some(corners) = layout.corners(src, t) else { return false };
+        let [Some(a), Some(b), Some(c)] = corners.map(index) else { return false };
+        if [a, b, c].iter().all(|&v| usize::from(v) < vertex_count) {
+            dst.copy_from_slice(&[a, b, c]);
+            if swap {
+                dst.swap(0, 2);
+            }
         } else {
-            out[dst] = 0;
-            out[dst + 1] = 0;
-            out[dst + 2] = 0;
+            dst.fill(0);
         }
     }
     true
@@ -1153,10 +1162,10 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc) -> Option<(PreparedBlas, u
     if !is_readable(d.inputs.data, table_bytes) {
         return None;
     }
-    let mut geoms = Vec::with_capacity(n);
+    let mut geoms = vec![RtGeomDesc::default(); n];
     let mut staging_used = 0usize;
     let mut staging_chunks = 0u32;
-    for i in 0..n {
+    for (i, slot) in geoms.iter_mut().enumerate() {
         let g = unsafe {
             if d.inputs.descs_layout == 1 {
                 let ptr = *(d.inputs.data as *const *const D3d12GeomDesc).add(i);
@@ -1266,20 +1275,20 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc) -> Option<(PreparedBlas, u
                 let hdr = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, 12)
                 };
-                let blocks = (u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) & 0x1FFFF) as usize;
-                let words = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
-                let Some(est) = 12usize
-                    .checked_add(blocks.saturating_mul(16))
-                    .and_then(|v| v.checked_add(words.checked_mul(4)?))
-                    .and_then(|v| v.checked_add(tris.checked_mul(6)?.max(1024)))
-                else {
+                let Some(layout) = PackedIndices::parse(hdr) else { continue };
+                if !is_readable(g.tris.index_buffer_va, layout.table) {
                     continue;
+                }
+                // SAFETY: the block and triangle records were checked above.
+                let prefix = unsafe {
+                    std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, layout.table)
                 };
-                if !is_readable(g.tris.index_buffer_va, est) {
+                let Some(len) = layout.byte_len(prefix, tris) else { continue };
+                if !is_readable(g.tris.index_buffer_va, len) {
                     continue;
                 }
                 let isrc = unsafe {
-                    std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
+                    std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, len)
                 };
                 let idx_count = tris * 3;
                 let bytes = (idx_count * 2).max(16);
@@ -1341,7 +1350,7 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc) -> Option<(PreparedBlas, u
         } else {
             (0, 0)
         };
-        geoms.push(RtGeomDesc {
+        *slot = RtGeomDesc {
             vertex_buf: vhandle,
             vertex_offset: voff,
             vertex_stride: vstride,
@@ -1354,11 +1363,27 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc) -> Option<(PreparedBlas, u
             transform_offset: toff,
             opaque: u64::from(g.flags & 3),
             vertex_format: vfmt,
-        });
+        };
     }
-    if geoms.is_empty() {
-        BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-        return None;
+    // GeometryIndex addresses the original material table. Keep holes for
+    // skipped geometries using one shared, zero-area triangle. This also
+    // replaces stale geometry when a rebuild makes every slot inactive.
+    if geoms.iter().any(|g| g.vertex_buf == 0) {
+        let bytes = 3 * std::mem::size_of::<[f32; 3]>();
+        let (handle, offset, ptr, chunk) = alloc_staging(m, bytes)?;
+        // SAFETY: the staging allocation holds three packed Float3 vertices.
+        unsafe { ptr.write_bytes(0, bytes) };
+        staging_used += bytes;
+        staging_chunks |= 1u32 << chunk;
+        for slot in geoms.iter_mut().filter(|g| g.vertex_buf == 0) {
+            *slot = RtGeomDesc {
+                vertex_buf: handle,
+                vertex_offset: offset,
+                vertex_stride: 12,
+                vertex_count: 3,
+                ..Default::default()
+            };
+        }
     }
     let allow_refit = (d.inputs.flags & BUILD_FLAG_ALLOW_UPDATE) != 0;
     let perform_update = (d.inputs.flags & BUILD_FLAG_PERFORM_UPDATE) != 0;
@@ -1503,6 +1528,26 @@ fn enqueue_compaction_query(m: &super::Metal, candidates: Vec<PendingCompactItem
     if let Some(sig) = m.rt_compact_query(&handles, buf_handle, 0, false) {
         state.sig = sig;
         state.items = candidates;
+    }
+}
+
+// A rebuild with no visible instances must also replace the header in
+// already-bound descriptor slots. Retire the old lease as for a TLAS copy.
+fn publish_empty_tlas(dest: u64) {
+    if let Some(empty) = rt::null_tlas_header_va() {
+        publish_unowned_tlas(dest, empty);
+    }
+}
+
+fn publish_unowned_tlas(dest: u64, header: u64) {
+    let old = tlas_map().lock().unwrap_or_else(|e| e.into_inner()).remove(&dest);
+    rt::register_tlas_header(dest, header);
+    if let Some(old) = old {
+        RETIRED_TLAS_CURR
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(old.lease);
     }
 }
 
@@ -1705,6 +1750,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             }
         }
         if blas_handles.is_empty() {
+            publish_empty_tlas(d.dest_va);
             return;
         }
         // Trim trailing inactive dummy slots (`mask == 0`) while preserving
@@ -1747,7 +1793,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         }
         // Always build fresh TLASes without `MTLAccelerationStructureUsageRefit`
         // so Apple Silicon produces a tighter top-level BVH.
-        if let Some(tlas) = m.rt_build_tlas(
+        let built = m.rt_build_tlas(
             sh,
             soff,
             metal_insts.len() as u64,
@@ -1755,8 +1801,16 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             instance_contribs,
             false,
             false,
-        ) {
-            stamp_tlas_staging(tlas.tlas_sig, 1u32 << tlas_chunk);
+        );
+        if let Some(chunk) = tlas_chunk {
+            if let Some(tlas) = &built {
+                stamp_tlas_staging(tlas.tlas_sig, 1u32 << chunk);
+            }
+        } else {
+            // The TLAS command buffer retains its inputs through completion.
+            m.release(sh);
+        }
+        if let Some(tlas) = built {
             TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
             TLAS_INSTS_TOTAL.fetch_add(n as u64, Ordering::Relaxed);
             TLAS_MATCHED_TOTAL.fetch_add(matched_insts, Ordering::Relaxed);
@@ -1856,6 +1910,138 @@ mod tests {
         assert_eq!(decode_format53_indices(&src, 1, 64, true), Some(vec![30, 20, 10]));
         // Out-of-bounds vertex index must degenerate the triangle cleanly.
         assert_eq!(decode_format53_indices(&src, 1, 25, false), Some(vec![0, 0, 0]));
+    }
+
+    #[test]
+    fn shadowing_keeps_the_original_build_for_unmatched_walks() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn original(_: usize, _: usize, _: u32, _: *const u8) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        let previous = ORIG_BUILD.swap(original as *const () as usize, Ordering::AcqRel);
+        build(0, 0, 0, std::ptr::null());
+        ORIG_BUILD.store(previous, Ordering::Release);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn inactive_subgeometry_does_not_renumber_the_next_material() {
+        let m = crate::metal::metal().expect("Metal backend");
+        let vertices = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+        let mut geoms = [D3d12GeomDesc {
+            ty: 0,
+            flags: 1,
+            tris: D3d12TrianglesDesc {
+                transform3x4_va: 0,
+                index_format: 0,
+                vertex_format: 6,
+                index_count: 0,
+                vertex_count: 3,
+                index_buffer_va: 0,
+                vertex_buffer_va: vertices.as_ptr() as u64,
+                vertex_stride: 12,
+            },
+        }; 2];
+        geoms[0].tris.vertex_count = 0;
+        geoms[1].flags = 0;
+        let desc = D3d12BuildDesc {
+            dest_va: 1,
+            inputs: D3d12Inputs {
+                ty: 1, flags: 0, num_descs: 2, descs_layout: 0,
+                data: geoms.as_ptr() as u64,
+            },
+            src_va: 0,
+            scratch_va: 0,
+        };
+        let (prep, _, _) = prepare_blas(m, &desc).expect("triangle");
+        assert_eq!(prep.geoms.len(), 2);
+        assert_eq!(prep.geoms[1].opaque, 0);
+        assert_eq!(prep.geoms[1].vertex_count, 3);
+        let blas = m.rt_build_blas(&prep.geoms, true, false).expect("BLAS with hole");
+        m.release(blas.handle);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn packed_triangle_in_last_instance_hits_then_misses_after_masked_rebuild() {
+        let m = crate::metal::metal().expect("Metal backend");
+        let vertices = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+        let mut indices = vec![0u8; 32 + 2 * 515];
+        indices[0] = 1;
+        indices[4] = 1;
+        indices[16..20].copy_from_slice(&512u32.to_le_bytes());
+        indices[28..32].copy_from_slice(&((1u32 << 7) | (2 << 14)).to_le_bytes());
+        indices[32 + 1024..].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+        let geom = D3d12GeomDesc {
+            ty: 0,
+            flags: 1,
+            tris: D3d12TrianglesDesc {
+                transform3x4_va: 0,
+                index_format: 53,
+                vertex_format: 6,
+                index_count: 3,
+                vertex_count: 3,
+                index_buffer_va: indices.as_ptr() as u64,
+                vertex_buffer_va: vertices.as_ptr() as u64,
+                vertex_stride: 12,
+            },
+        };
+        let blas_va = std::ptr::addr_of!(geom) as u64;
+        let build = |ty, data, num_descs| {
+            let desc = D3d12BuildDesc {
+                dest_va: data,
+                inputs: D3d12Inputs { ty, flags: 0, num_descs, descs_layout: 0, data },
+                src_va: 0,
+                scratch_va: 0,
+            };
+            shadow_build_batch(1, std::ptr::addr_of!(desc).cast(), std::mem::size_of_val(&desc));
+        };
+        build(1, blas_va, 1);
+
+        // Only the last instance is visible. Its descriptor ends beyond the
+        // ring chunk and its translation moves the triangle to z = 2.
+        let count = TLAS_STAGING_CHUNK_SIZE / std::mem::size_of::<MetalInstanceDesc>() + 1;
+        let mut instances = vec![D3d12InstanceDesc {
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 2.0]],
+            id_and_mask: 0,
+            contrib_and_flags: 0,
+            blas_va,
+        }; count];
+        let va = instances.as_ptr() as u64;
+        instances[count - 1].contrib_and_flags = 73;
+        instances[count - 1].id_and_mask = 0x4000_0007;
+        let dxil = include_bytes!(concat!(env!("OUT_DIR"), "/metal-rayquery.dxil"));
+        let pipe = m.compute_pipeline(dxil, false).expect("RayQuery");
+        let heap = m.new_buffer(64).unwrap();
+        let out = m.new_buffer(64).unwrap();
+        let trace = || {
+            build(0, va, count as u32);
+            let header = rt::lookup_tlas_header(va).expect("TLAS header");
+            // SAFETY: the two three-word heap entries fit the shared buffer.
+            unsafe {
+                (heap.cpu as *mut [u64; 6]).write([header, 0, 0, out.gpu, 0, 64]);
+            }
+            let mut stream = crate::metal::Stream::default();
+            stream.dispatch(pipe.handle, [2, 1, 1], (heap.handle, 0), &[], [1, 1, 1]);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            // SAFETY: the dispatch wrote two four-word records and has completed.
+            unsafe { (out.cpu as *const [u32; 8]).read() }
+        };
+        let hit = trace();
+        assert_eq!(hit[0], 1);
+        assert_eq!(f32::from_bits(hit[1]), 2.0);
+        assert_eq!(hit[2], 73);
+        assert_eq!(hit[4], 0);
+        instances[count - 1].id_and_mask = 7;
+        assert_eq!(trace()[0], 0);
+        rt::unregister_tlas_header(va);
+        if let Some(entry) = blas_map().write().unwrap().remove(&blas_va) {
+            BLAS_TOTAL_BYTES.fetch_sub(entry.blas.size, Ordering::Relaxed);
+        }
+        m.release(heap.handle);
+        m.release(out.handle);
+        m.release(pipe.handle);
     }
 
     #[test]
