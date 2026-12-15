@@ -12,6 +12,12 @@ Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
 5. Signs Wine's loader (`bin/wine` and `lib/wine/x86_64-unix/wine`) ad hoc, because MetalFX temporal upscaling needs a process with a valid code signature.
 6. Builds `gdk-run.exe`.
 
+The bundled Wine driver applies WASAPI playback volume to each render stream.
+The Mac's output volume and mute still control the final signal. Rebuild the
+patched runtime with `./setup.sh` after updating. A separately installed Wine
+can have different volume behavior. To test gain and routing logic with no
+output device, run `sh tools/macos/tests/coreaudio-render-gain.sh`.
+
 To verify the CoreAudio timer patch, run `tools/macos/tests/coreaudio-event-timer.sh`
 with MinGW-w64 installed and a default audio output device available. Set
 `WINE` to test a specific CrossOver executable. Pass `--expect-unpatched` to
@@ -122,6 +128,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_SHADER_DUMP_DIR=<dir>` | Write each translated compute shader once as `<hash>.dxil` (and `<hash>.metal` when MSL was made; the first run with it translates compute shaders again, to make that) to a directory outside the repo, in the format `MACBOX_SHADER_OVERRIDE_DIR` reads back. Keep dumps local: they are derived from title code |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
+| `MACBOX_AUDIO_DEFAULT_ONLY=1` | Use the macOS default output unit even for a cached or explicitly selected render endpoint. Capture stays on the requested device. Setting `MACBOX_AUDIO_FOLLOW_DEFAULT=0` takes precedence. |
+| `MACBOX_AUDIO_ROUTE_LOG=1` | Report the render unit type, default device match at stream creation (−1 if unknown), software volume and channel count without logging device names. |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
 | `MACBOX_EFFICIENCY_MODE=1` | Keep Windows process power throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) instead of opting out of it at startup |
 | `MACBOX_PROCESS_PRIORITY=normal\|0` | Keep normal Windows process priority instead of raising it to `ABOVE_NORMAL_PRIORITY_CLASS` |
@@ -129,7 +137,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_DSP_ASYNC=0` | Compute `XDsp` mono convolutions on the calling thread instead of the default dedicated DSP worker |
 | `MACBOX_AUDIO_PRIORITY=0` | Don't raise audio threads to `THREAD_PRIORITY_HIGHEST` or promote them in macOS scheduling (QoS `USER_INTERACTIVE` for every audio thread, or `THREAD_PRECEDENCE_POLICY` where macOS refuses the QoS request, as it does for Wine threads; plus `THREAD_TIME_CONSTRAINT_POLICY` for the threads that drive `XApu`/`XDsp`) |
 | `MACBOX_AUDIO_RT=0` | Keep the audio priority boost but skip `THREAD_TIME_CONSTRAINT_POLICY` (real-time scheduling) for the threads that drive `XApu`/`XDsp` |
-| `MACBOX_MUTE=1` | Silence the title's audio output, for automated runs (`./macbox.sh --mute`). Every WASAPI render buffer the process hands back is played as silence (`AUDCLNT_BUFFERFLAGS_SILENT`); streams and their timing stay as without it. The session volume is not used, because Wine's Core Audio driver applies it to the output device's own volume. The log says `the title's audio output is silenced` when it is in place |
+| `MACBOX_MUTE=1` | Silence the title's audio output, for automated runs (`./macbox.sh --mute`). Every WASAPI render buffer the process hands back is played as silence (`AUDCLNT_BUFFERFLAGS_SILENT`); streams and their timing stay as without it. This also works on older drivers that apply session volume to the output device. The log says `the title's audio output is silenced` when it is in place |
 | `MACBOX_AUDIO_DIAG=1` | Log, every 2.5 s, the audio mixer rate (`XApuGetResultCount` calls per second), Opus and DSP timings, and whether audio threads were promoted |
 | `MACBOX_WALK_PARTIAL=auto\|all\|<hashes>` | Opt-in partial wave64 walk opening for cross-lane reads when a full exact walk fails |
 | `MACBOX_TEXTURE_BACK=0\|1` | Copy GPU-written water height/displacement textures back to CPU memory so water physics works (`tools/macos/run.sh` defaults to `1`) |

@@ -1,0 +1,252 @@
+winecoreaudio: keep WASAPI render volumes local to the stream.
+
+Changing a render session should never set the shared output device gain.
+Scale interleaved PCM after copying from the ring. Leave capture alone.
+Optionally follow the default even for a stale, explicitly chosen endpoint.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Apply after
+coreaudio-follow-default-output.patch.
+
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -102,8 +102,10 @@
+     UINT64 written_frames;
+     INT32 getbuf_last;
+     WAVEFORMATEX *fmt;
+     BYTE *local_buffer, *cap_buffer, *wrap_buffer, *resamp_buffer, *tmp_buffer;
++    BOOL scale_render;
++    float render_gain[];
+ };
+
+ static const REFERENCE_TIME def_period = 100000;
+ static const REFERENCE_TIME min_period = 50000;
+@@ -381,17 +383,99 @@
+
+ static void silence_buffer(struct coreaudio_stream *stream, BYTE *buffer, UINT32 frames)
+ {
+     WAVEFORMATEXTENSIBLE *fmtex = (WAVEFORMATEXTENSIBLE*)stream->fmt;
+-    if((stream->fmt->wFormatTag == WAVE_FORMAT_PCM ||
++    if (stream->flow == eRender && stream->dev_desc.mFormatID == kAudioFormatALaw)
++        memset(buffer, 0xd5, frames * stream->fmt->nBlockAlign);
++    else if (stream->flow == eRender && stream->dev_desc.mFormatID == kAudioFormatULaw)
++        memset(buffer, 0xff, frames * stream->fmt->nBlockAlign);
++    else if((stream->fmt->wFormatTag == WAVE_FORMAT_PCM ||
+         (stream->fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+          IsEqualGUID(&fmtex->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM))) &&
+        stream->fmt->wBitsPerSample == 8)
+         memset(buffer, 128, frames * stream->fmt->nBlockAlign);
+     else
+         memset(buffer, 0, frames * stream->fmt->nBlockAlign);
+ }
+
++static BOOL force_default_output(EDataFlow flow);
++
++/* Scale the magnitude in linear space for the two G.711 formats accepted
++ * by ca_get_audiodesc. Quantize back into the original sign and segment. */
++static BYTE scale_g711(BYTE encoded, float gain, BOOL alaw)
++{
++    BYTE mask = alaw ? 0x55 : 0xff;
++    BYTE value = encoded ^ mask;
++    UINT32 segment = (value >> 4) & 7, mantissa = value & 15, magnitude;
++    if (gain == 0.0f) return alaw ? 0xd5 : 0xff;
++    if (alaw) {
++        magnitude = segment ? ((mantissa * 16 + 264) << (segment - 1)) : mantissa * 16 + 8;
++        magnitude = (UINT32)(magnitude * gain);
++        segment = magnitude >= 256;
++        while (magnitude >= 512) {
++            magnitude >>= 1;
++            ++segment;
++        }
++        mantissa = (magnitude >> 4) & 15;
++    } else {
++        magnitude = ((mantissa * 8 + 132) << segment) - 132;
++        magnitude = (UINT32)(magnitude * gain) + 132;
++        segment = 0;
++        while (magnitude >= 256) {
++            magnitude >>= 1;
++            ++segment;
++        }
++        mantissa = (magnitude >> 3) & 15;
++    }
++    return ((value & 0x80) | (segment << 4) | mantissa) ^ mask;
++}
++
++/* Apply the session gain to this stream's interleaved output, never to the
++ * device or the source ring. Called with the stream lock held. The common
++ * unity path does no additional work in the render callback. */
++static void scale_render_buffer(struct coreaudio_stream *stream, BYTE *data, UINT32 frames)
++{
++    const AudioStreamBasicDescription *desc = &stream->dev_desc;
++    UINT32 i, channel, bytes = desc->mBitsPerChannel / 8;
++    UINT32 channels = stream->fmt->nChannels;
++    BOOL fp = !!(desc->mFormatFlags & kAudioFormatFlagIsFloat);
++
++    BOOL alaw = desc->mFormatID == kAudioFormatALaw;
++    BOOL g711 = alaw || desc->mFormatID == kAudioFormatULaw;
++
++    if (!bytes || channels * bytes != stream->fmt->nBlockAlign) return;
++    if (g711 ? bytes != 1 : desc->mFormatID != kAudioFormatLinearPCM) return;
++    for (i = 0; i < frames; ++i) {
++        for (channel = 0; channel < channels; ++channel, data += bytes) {
++            float gain = stream->render_gain[channel];
++            if (gain == 1.0f) continue;
++            if (g711) {
++                *data = scale_g711(*data, gain, alaw);
++            } else if (gain == 0.0f) {
++                memset(data, bytes == 1 ? 128 : 0, bytes);
++            } else if (fp && bytes == 4) {
++                float v;
++                memcpy(&v, data, sizeof(v));
++                v *= gain;
++                memcpy(data, &v, sizeof(v));
++            } else if (fp && bytes == 8) {
++                double v;
++                memcpy(&v, data, sizeof(v));
++                v *= gain;
++                memcpy(data, &v, sizeof(v));
++            } else if (!fp && bytes == 1) {
++                data[0] = 128 + (int)((data[0] - 128) * gain);
++            } else if (!fp && bytes <= 4) {
++                /* Sign-extend packed little-endian 16/24/32-bit PCM. */
++                INT32 v = (data[bytes - 1] & 0x80) ? -1 : 0;
++                memcpy(&v, data, bytes);
++                v = (INT32)((double)v * gain);
++                memcpy(data, &v, bytes);
++            }
++        }
++    }
++}
++
+ /* CA is pulling data from us */
+ static OSStatus ca_render_cb(void *user, AudioUnitRenderActionFlags *flags,
+         const AudioTimeStamp *ts, UInt32 bus, UInt32 nframes,
+         AudioBufferList *data)
+@@ -412,8 +496,11 @@
+             memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, chunk_bytes);
+             memcpy(((BYTE *)data->mBuffers[0].mData) + chunk_bytes, stream->local_buffer, to_copy_bytes - chunk_bytes);
+         }else
+             memcpy(data->mBuffers[0].mData, stream->local_buffer + lcl_offs_bytes, to_copy_bytes);
++
++        if (stream->scale_render && to_copy_frames)
++            scale_render_buffer(stream, data->mBuffers[0].mData, to_copy_frames);
+
+         stream->lcl_offs_frames += to_copy_frames;
+         stream->lcl_offs_frames %= stream->bufsize_frames;
+         stream->held_frames -= to_copy_frames;
+@@ -543,8 +630,12 @@
+     AudioComponentInstance unit;
+     AudioComponent comp;
+     AudioComponentDescription desc;
+     OSStatus sc;
++
++    /* Follow the system even if the client's cached endpoint changed
++     * during setup. This also covers format probes for that endpoint. */
++    if (force_default_output(dataflow)) follow_default = TRUE;
+
+     memset(&desc, 0, sizeof(desc));
+     desc.componentType = kAudioUnitType_Output;
+     desc.componentSubType = (dataflow == eRender && follow_default)
+@@ -762,8 +853,14 @@
+
+     return id;
+ }
+
++static BOOL force_default_output(EDataFlow flow)
++{
++    const char *only = getenv("MACBOX_AUDIO_DEFAULT_ONLY");
++    return flow == eRender && only && !strcmp(only, "1") && follow_default_output();
++}
++
+ static NTSTATUS unix_create_stream(void *args)
+ {
+     struct create_stream_params *params = args;
+     struct coreaudio_stream *stream;
+@@ -772,9 +869,9 @@
+     SIZE_T size;
+
+     params->result = S_OK;
+
+-    if (!(stream = calloc(1, sizeof(*stream)))) {
++    if (!(stream = calloc(1, sizeof(*stream) + params->fmt->nChannels * sizeof(float)))) {
+         params->result = E_OUTOFMEMORY;
+         return STATUS_SUCCESS;
+     }
+
+@@ -802,8 +899,9 @@
+         params->result = AUDCLNT_E_DEVICE_INVALIDATED;
+         goto end;
+     }
+
++    if (force_default_output(stream->flow)) stream->follow_default = TRUE;
+     params->result = ca_setup_audiounit(stream->flow, stream->unit, stream->fmt, &stream->dev_desc, &stream->converter);
+     if(FAILED(params->result)) goto end;
+
+     input.inputProcRefCon = stream;
+@@ -851,8 +949,21 @@
+     if(sc != noErr){
+         WARN("Unit failed to start: %x\n", (int)sc);
+         params->result = osstatus_to_hresult(sc);
+         goto end;
++    }
++
++    if (stream->flow == eRender) {
++        const char *log_route = getenv("MACBOX_AUDIO_ROUTE_LOG");
++        if (log_route && !strcmp(log_route, "1")) {
++            AudioDeviceID id = kAudioObjectUnknown;
++            UInt32 len = sizeof(id);
++            OSStatus status = AudioUnitGetProperty(stream->unit, kAudioOutputUnitProperty_CurrentDevice,
++                                                   kAudioUnitScope_Global, 0, &id, &len);
++            int match = status == noErr && id != kAudioObjectUnknown ? id == default_output_dev_id() : -1;
++            fprintf(stderr, "macbox_audio: default_unit=%d default_match=%d software_volume=1 channels=%u\n",
++                    !!stream->follow_default, match, (unsigned)stream->fmt->nChannels);
++        }
+     }
+
+     size = stream->bufsize_frames * stream->fmt->nBlockAlign;
+     if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+@@ -1792,9 +1903,9 @@
+
+     return STATUS_SUCCESS;
+ }
+
+-static NTSTATUS unix_set_volumes(void *args)
++static NTSTATUS unix_set_capture_volumes(void *args)
+ {
+     struct set_volumes_params *params = args;
+     struct coreaudio_stream *stream = handle_get_stream(params->stream);
+     Float32 level = params->master_volume;
+@@ -1823,8 +1934,33 @@
+             WARN("Couldn't set channel #%u volume: %x\n", i, (int)sc);
+         }
+     }
+
++    return STATUS_SUCCESS;
++}
++
++static float render_level(float v)
++{
++    if (!(v > 0.0f)) return 0.0f;
++    return v < 1.0f ? v : 1.0f;
++}
++
++static NTSTATUS unix_set_volumes(void *args)
++{
++    const struct set_volumes_params *params = args;
++    struct coreaudio_stream *stream = handle_get_stream(params->stream);
++    UINT32 i;
++
++    if (stream->flow != eRender) return unix_set_capture_volumes(args);
++    os_unfair_lock_lock(&stream->lock);
++    stream->scale_render = FALSE;
++    for (i = 0; i < stream->fmt->nChannels; ++i) {
++        float gain = render_level(params->master_volume) * render_level(params->session_volumes[i])
++                     * render_level(params->volumes[i]);
++        stream->render_gain[i] = gain;
++        if (gain != 1.0f) stream->scale_render = TRUE;
++    }
++    os_unfair_lock_unlock(&stream->lock);
+     return STATUS_SUCCESS;
+ }
+
+ static NTSTATUS unix_set_event_handle(void *args)
