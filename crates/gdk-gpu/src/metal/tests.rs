@@ -7263,3 +7263,162 @@ fn in_pass_fragment_uav_barrier_and_merged_pass_split_order_reads_and_preserve_s
         m.release(h);
     }
 }
+
+#[test]
+fn async_compute_cross_queue_wait_orders_compute_to_direct_and_direct_to_compute() {
+    let Some(m) = bridge("async_compute_cross_queue_wait_orders_compute_to_direct_and_direct_to_compute") else {
+        return;
+    };
+    const SCRATCH_BYTES: usize = 8 << 20;
+    const ITERS: u32 = 16;
+
+    let scratch_a = m.new_buffer(SCRATCH_BYTES).expect("scratch_a");
+    let scratch_b = m.new_buffer(SCRATCH_BYTES).expect("scratch_b");
+    let src_vals = m.new_buffer(256).expect("src_vals");
+    let shared = m.new_buffer(256).expect("shared");
+    let dst_vals = m.new_buffer(256).expect("dst_vals");
+
+    let errors_before = m.errors();
+    for iter in 0..ITERS {
+        let c_to_d_val = 0xC0DE_0000u32 | iter;
+        let d_to_c_val = 0xD1EC_0000u32 | iter;
+        // SAFETY: shared buffers live until released after `m.wait`.
+        unsafe {
+            *(src_vals.cpu as *mut u32) = c_to_d_val;
+            *(src_vals.cpu as *mut u32).add(1) = d_to_c_val;
+            *(shared.cpu as *mut u32) = 0xDEAD_BEEF;
+            *(dst_vals.cpu as *mut u32) = 0;
+            *(dst_vals.cpu as *mut u32).add(1) = 0;
+        }
+
+        // Direction 1: Compute queue (`flags = 1`) runs a heavy copy chain before writing
+        // `c_to_d_val` into `shared[0]`; Direct queue (`flags = 0`, `wait_other = c_ser`)
+        // must wait on `compute_event` before reading `shared[0]` into `dst_vals[0]`.
+        let mut prod_c = Stream::default();
+        for _ in 0..4 {
+            prod_c.copy((scratch_a.handle, 0), (scratch_b.handle, 0), SCRATCH_BYTES as u64);
+            prod_c.copy((scratch_b.handle, 0), (scratch_a.handle, 0), SCRATCH_BYTES as u64);
+        }
+        prod_c.copy((src_vals.handle, 0), (shared.handle, 0), 4);
+        let c_ser = m.submit_words_with_wait_detailed(prod_c.sealed(), 1, 0).expect("compute producer");
+
+        let mut cons_d = Stream::default();
+        cons_d.copy((shared.handle, 0), (dst_vals.handle, 0), 4);
+        // Also run a heavy direct copy chain before writing `d_to_c_val` into `shared[4]`.
+        for _ in 0..4 {
+            cons_d.copy((scratch_a.handle, 0), (scratch_b.handle, 0), SCRATCH_BYTES as u64);
+            cons_d.copy((scratch_b.handle, 0), (scratch_a.handle, 0), SCRATCH_BYTES as u64);
+        }
+        cons_d.copy((src_vals.handle, 4), (shared.handle, 4), 4);
+        let d_ser = m.submit_words_with_wait_detailed(cons_d.sealed(), 0, c_ser).expect("direct consumer/producer");
+
+        // Direction 2: Compute queue (`flags = 1`, `wait_other = d_ser`) must wait on `event`
+        // before reading `shared[4]` into `dst_vals[4]`.
+        let mut cons_c = Stream::default();
+        cons_c.copy((shared.handle, 4), (dst_vals.handle, 4), 4);
+        let c2_ser = m.submit_words_with_wait_detailed(cons_c.sealed(), 1, d_ser).expect("compute consumer");
+
+        assert!(m.wait(c2_ser, Duration::from_secs(10)) >= c2_ser, "iter {iter}: GPU did not finish");
+        // SAFETY: `c2_ser` completed on the GPU.
+        let (got_d, got_c) = unsafe { (*(dst_vals.cpu as *const u32), *(dst_vals.cpu as *const u32).add(1)) };
+        assert_eq!(got_d, c_to_d_val, "iter {iter}: direct read stale value before compute finished");
+        assert_eq!(got_c, d_to_c_val, "iter {iter}: compute read stale value before direct finished");
+    }
+    assert_eq!(m.errors(), errors_before, "cross-queue async compute test hit GPU errors");
+
+    for h in [scratch_a.handle, scratch_b.handle, src_vals.handle, shared.handle, dst_vals.handle] {
+        m.release(h);
+    }
+}
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn async_compute_interleaved_tlab_scratch_and_indirect_cut_stress() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "async_compute_interleaved_tlab_scratch_and_indirect_cut_stress";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let container = with_root_signature(COUNT, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+
+    // Exercise > 32 interleaved compute + direct submissions with in-flight overlap so
+    // shared TLAB[32], scratch[32], per-queue MTLFence, and K_INDIRECT compute cuts
+    // all wrap around concurrently across `queue` and `compute_queue`.
+    const BATCHES: usize = 48;
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let src_args = m.new_buffer(BATCHES * 16).expect("src_args");
+    let words = memory.words();
+    words.fill(0);
+    // SAFETY: `src_args` is shared CPU-writable buffer of `BATCHES * 16` bytes.
+    let args_slice = unsafe { std::slice::from_raw_parts_mut(src_args.cpu as *mut u32, BATCHES * 4) };
+    for i in 0..BATCHES {
+        let groups = (i as u32 % 5) + 1;
+        args_slice[i * 4] = groups;
+        args_slice[i * 4 + 1] = 1;
+        args_slice[i * 4 + 2] = 1;
+        args_slice[i * 4 + 3] = 0;
+    }
+
+    let errors_before = m.errors();
+    let mut last_c = 0u64;
+    let mut last_d = 0u64;
+    let mut last_serial = 0u64;
+    for i in 0..BATCHES {
+        let arg_off = (i * 16) as u64;
+        let ctr_off = (0x2000 + i * 4) as u64;
+        let counter = (w.gpu + ctr_off).to_le_bytes();
+        let is_compute = i % 2 == 0;
+        let mut s = Stream::default();
+        // Copy indirect args into wrapped title memory, emit a buffer barrier
+        // (triggering `K_INDIRECT` cut when `MACBOX_METAL_INDIRECT_COMPUTE_CUT=1`),
+        // then run a counted indirect dispatch that uses both TLAB and scratch rings.
+        s.copy((src_args.handle, arg_off), (w.handle, arg_off), 16);
+        s.barrier();
+        let what = stream::Indirect::Dispatch {
+            pipeline: pipeline.handle,
+            threads: pipeline.threads,
+            heaps: (0, 0),
+            arguments: &counter,
+        };
+        s.indirect(what, (w.handle, arg_off), 16, 1, None, 1 << 20);
+        // Also run a second encoder after a copy to exercise per-queue `MTLFence` updates.
+        s.copy((src_args.handle, arg_off), (w.handle, 0x4000 + arg_off), 16);
+        s.barrier();
+        s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &counter, [1, 1, 1]);
+
+        let wait_other = if is_compute { last_d } else { last_c };
+        let ser = m
+            .submit_words_with_wait_detailed(s.sealed(), u64::from(is_compute), wait_other)
+            .unwrap_or_else(|fail| panic!("batch {i} (compute={is_compute}) failed: {fail:?}"));
+        if is_compute {
+            last_c = ser;
+        } else {
+            last_d = ser;
+        }
+        last_serial = ser;
+    }
+    assert!(m.wait(last_serial, Duration::from_secs(15)) >= last_serial, "GPU did not finish stress batches");
+    assert_eq!(m.errors(), errors_before, "async compute TLAB/scratch/indirect-cut stress hit GPU errors");
+    let out = memory.words();
+    for i in 0..BATCHES {
+        let expected = ((i as u32 % 5) + 1) + 1;
+        let got = out[(0x2000 / 4) + i];
+        assert_eq!(got, expected, "batch {i}: wrong counter (TLAB/scratch/fence corruption)");
+    }
+
+    m.release(src_args.handle);
+    m.release(w.handle);
+    m.release(pipeline.handle);
+}

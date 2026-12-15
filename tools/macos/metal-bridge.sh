@@ -100,7 +100,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 40
+#define ABI 41
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -142,8 +142,7 @@ static int done_window_failed;
 // the prior pass's fragment stage on Apple Silicon TBDR).
 static id<MTLFence> fence;
 static id<MTLFence> rfence;
-static int rfence_armed;
-static int render_barrier_pending;
+static id<MTLFence> compute_fence;
 static id<MTLResidencySet> residency;
 static id<MTLResidencySet> residency_wraps;
 static id<MTLResidencySet> residency_recent;
@@ -210,6 +209,32 @@ static int order_release(u64 seq)
     id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
     if (!r) return bumped;
     [r encodeSignalEvent:queue_order_fast value:top];
+    [r commit];
+    return bumped;
+}
+static id<MTLEvent> compute_order_fast;
+static _Atomic int compute_order_fault_seen;
+static inline void compute_order_wait(id<MTLCommandBuffer> cb, u64 seq)
+{
+    if (compute_order_fast && !atomic_load_explicit(&compute_order_fault_seen, memory_order_acquire))
+        [cb encodeWaitForEvent:compute_order_fast value:seq];
+    else
+        [cb encodeWaitForEvent:compute_order_event value:seq];
+}
+static inline void compute_order_signal(id<MTLCommandBuffer> cb, u64 seq)
+{
+    if (compute_order_fast) [cb encodeSignalEvent:compute_order_fast value:seq];
+    [cb encodeSignalEvent:compute_order_event value:seq];
+}
+static int compute_order_release(u64 seq)
+{
+    int bumped = bump_shared_event(compute_order_event, seq);
+    if (!compute_order_fast) return bumped;
+    atomic_store_explicit(&compute_order_fault_seen, 1, memory_order_release);
+    u64 top = compute_order_seq > seq ? compute_order_seq : seq;
+    id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
+    if (!r) return bumped;
+    [r encodeSignalEvent:compute_order_fast value:top];
     [r commit];
     return bumped;
 }
@@ -1920,6 +1945,10 @@ static NTSTATUS init(void *p)
                 compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
                 compute_event = [device newSharedEvent];
                 compute_order_event = [device newSharedEvent];
+                if (queue_order_fast && order_recovery_queue) {
+                    compute_order_fast = [device newEvent];
+                }
+                compute_fence = [device newFence];
             }
             fence = [device newFence];
             rfence = [device newFence];
@@ -4518,7 +4547,7 @@ static void ap_enqueue(struct ap_job job)
     pthread_mutex_unlock(&ap_lock);
 }
 
-struct present_args { u64 frame, refit, texture, overlay, plugin_overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args { u64 frame, refit, texture, overlay, plugin_overlay, ok, width, height, cpu_ns, waited_ns, wait_compute; };
 static NTSTATUS present(void *p)
 {
     pcore_promote_thread_once();
@@ -4651,14 +4680,19 @@ static NTSTATUS present(void *p)
                                 if (queue_order_event && queue_order_seq > 0) {
                                     order_wait(cb_interp, queue_order_seq);
                                 }
+                                if (a->wait_compute > 0 && compute_event) {
+                                    u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                                    u64 c_wait = a->wait_compute < c_max ? a->wait_compute : c_max;
+                                    if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                                        [cb_interp encodeWaitForEvent:compute_event value:c_wait];
+                                    }
+                                }
                                 u64 slot_wait_val = ap_slot_done_val[slot];
                                 if (ap_slot_done_val[slot] > 0) {
                                     [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
                                 }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-async";
-                                rfence_armed = 0;
-                                render_barrier_pending = 0;
                                 [fg_blit copyFromTexture:cur_kind ? fg_preui_tex[cur_kind - 1] : asrc sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
@@ -4961,10 +4995,15 @@ static NTSTATUS present(void *p)
                                 if (queue_order_event && queue_order_seq > 0) {
                                     order_wait(cb_interp, queue_order_seq);
                                 }
+                                if (a->wait_compute > 0 && compute_event) {
+                                    u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+                                    u64 c_wait = a->wait_compute < c_max ? a->wait_compute : c_max;
+                                    if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                                        [cb_interp encodeWaitForEvent:compute_event value:c_wait];
+                                    }
+                                }
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 if (error_info_level() > 0) fg_blit.label = @"fg-blit-sync";
-                                rfence_armed = 0;
-                                render_barrier_pending = 0;
                                 [fg_blit copyFromTexture:cur_src sourceSlice:0 sourceLevel:0
                                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(out_w, out_h, 1)
                                                toTexture:cur_c destinationSlice:0 destinationLevel:0
@@ -5149,6 +5188,13 @@ static NTSTATUS present(void *p)
         if (queue_order_event && queue_order_seq > 0) {
             order_wait(commands, queue_order_seq);
         }
+        if (a->wait_compute > 0 && compute_event) {
+            u64 c_max = atomic_load_explicit(&last_compute_serial, memory_order_acquire);
+            u64 c_wait = a->wait_compute < c_max ? a->wait_compute : c_max;
+            if (c_wait > 0 && compute_event.signaledValue < c_wait) {
+                [commands encodeWaitForEvent:compute_event value:c_wait];
+            }
+        }
         int pres_fence_armed = 0;
         if (__builtin_expect(fg_cal_cur != nil, 0)) {
             // First encoder of this command buffer: earlier ones are ordered
@@ -5156,8 +5202,6 @@ static NTSTATUS present(void *p)
             // blit below overwrites, so that blit waits for its `fence` update.
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             pres_fence_armed = fg_cal_encode(commands, fg_cal_cur, fg_cal_prev, fg_cal_mv);
-            rfence_armed = 0;
-            render_barrier_pending = 0;
         }
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
@@ -5206,8 +5250,6 @@ static NTSTATUS present(void *p)
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
-        rfence_armed = 0;
-        render_barrier_pending = 0;
         [encoder endEncoding];
         u64 pres_qseq = queue_order_event ? ++queue_order_seq : 0;
         if (pres_qseq > 0) order_signal(commands, pres_qseq);
