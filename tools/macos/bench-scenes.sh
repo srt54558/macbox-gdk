@@ -11,7 +11,9 @@
 # A scene is a folder under --scenes, kept outside this repository (it holds a title's saves):
 #   <scene>/data.clean/   copied over --data-dir before every run, so each run starts from the
 #                         same save. Only the folders in data.clean are replaced; anything else in
-#                         the data dir (caches) is kept.
+#                         the data dir (caches) is kept. A folder this script did not put there
+#                         itself (real saves, say) is renamed to <name>.before-bench-<time>, never
+#                         deleted; .bench-scenes-restored in the data dir lists the folders it put.
 #   <scene>/keys          optional, one MACBOX_KEYS spec (`<sec>:<Key>[:<hold>],...`) that drives
 #                         the title from its menus into the world.
 # Runs are windowed (the harness launches macbox.sh); stats level 2 by default, because level 3
@@ -91,6 +93,7 @@ done
 case "$LABEL" in */*|*" "*) echo "bench-scenes: --label takes no '/' or spaces" >&2; exit 2 ;; esac
 [ -n "$OUT" ] || OUT="/tmp/macbox-bench-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$OUT" "$DATA_DIR"
+restored_list="$DATA_DIR/.bench-scenes-restored"
 
 rows="$OUT/.$LABEL.rows"
 : > "$rows"
@@ -103,11 +106,19 @@ for scene_dir in "$SCENES"/*/; do
     n=1
     while [ "$n" -le "$RUNS" ]; do
         # Restore only what the scene holds, leaving the data dir's other folders (caches) alone.
+        # --data-dir may also hold real saves: what this script did not restore itself is moved
+        # aside, not deleted.
         for entry in "$scene_dir"data.clean/* "$scene_dir"data.clean/.[!.]*; do
             [ -e "$entry" ] || continue
             name=$(basename "$entry")
+            if [ -e "$DATA_DIR/$name" ] && ! grep -qxF "$name" "$restored_list" 2>/dev/null; then
+                aside="$DATA_DIR/$name.before-bench-$(date +%Y%m%d-%H%M%S)"
+                mv "$DATA_DIR/$name" "$aside"
+                echo "bench-scenes: kept the existing $DATA_DIR/$name as $aside" >&2
+            fi
             rm -rf "${DATA_DIR:?}/$name"
             cp -Rp "$entry" "$DATA_DIR/$name"
+            grep -qxF "$name" "$restored_list" 2>/dev/null || printf '%s\n' "$name" >> "$restored_list"
         done
         run="$OUT/$LABEL-$scene-$n"
         rm -rf "$run"

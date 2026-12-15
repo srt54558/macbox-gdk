@@ -273,6 +273,60 @@ if [ -z "${MACBOX_HOME_DIR:-}" ] && [ -d "$HOME/macbox" ]; then
     export MACBOX_HOME_DIR="$HOME/macbox"
 fi
 
+# The Wine prefix, kept outside the repository. The paths below need it.
+if [ "$WINE_IS_ARM64" = 1 ]; then
+    export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix-arm64}"
+else
+    export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix}"
+fi
+
+# Translated shaders go to the folder ./macbox.sh uses, so a direct run.sh
+# or prewarm.sh run fills the cache a later ./macbox.sh run reads.
+d MACBOX_CACHE_DIR "$HOME/Library/Caches/macbox-gdk/cache"
+
+# Saves and title storage (MACBOX_DATA_DIR). Left unset, gdk-run uses Wine's
+# %LOCALAPPDATA%\macbox\data. That is inside the prefix above, which is under
+# ~/Library/Caches: clearing MacBox's caches, a cleanup tool or a new prefix
+# would delete the saves. They live in Application Support instead. Saves an
+# earlier run left in the prefix move there once, by a rename on the same
+# volume. Nothing is copied or merged: when a rename cannot do it, the saves
+# stay where they are and are still used, and a warning says where they are.
+if [ -z "${MACBOX_DATA_DIR:-}" ]; then
+    data_new="$HOME/Library/Application Support/macbox-gdk/data"
+    data_old=""
+    data_olds=0
+    for cand in "$WINEPREFIX"/drive_c/users/*/AppData/Local/macbox/data; do
+        [ -d "$cand" ] && [ ! -L "$cand" ] && [ -n "$(ls -A "$cand" 2>/dev/null)" ] || continue
+        data_old="$cand"
+        data_olds=$((data_olds + 1))
+    done
+    if [ -n "$(ls -A "$data_new" 2>/dev/null)" ]; then
+        [ "$data_olds" -eq 0 ] \
+            || echo "macbox: older saves remain in the Wine prefix ($data_old); they were not merged into $data_new" >&2
+        export MACBOX_DATA_DIR="$data_new"
+    elif [ "$data_olds" -gt 1 ]; then
+        echo "macbox: saves found for more than one Wine user in $WINEPREFIX; using Wine's default. Set MACBOX_DATA_DIR to choose" >&2
+    elif [ "$data_olds" -eq 1 ]; then
+        mkdir -p "$(dirname "$data_new")"
+        volume() { df -P "$1" | awk 'NR == 2 { print $1 }'; }
+        if [ "$(volume "$data_old")" = "$(volume "$(dirname "$data_new")")" ] \
+            && { [ ! -e "$data_new" ] || rmdir "$data_new" 2> /dev/null; } \
+            && mv "$data_old" "$data_new" 2> /dev/null; then
+            echo "macbox: moved saves out of the Wine prefix: $data_old -> $data_new" >&2
+            export MACBOX_DATA_DIR="$data_new"
+        elif [ -n "$(ls -A "$data_new" 2>/dev/null)" ]; then
+            # Another run moved them first.
+            export MACBOX_DATA_DIR="$data_new"
+        else
+            echo "macbox: could not move saves out of the Wine prefix; still using $data_old. Set MACBOX_DATA_DIR to choose" >&2
+            export MACBOX_DATA_DIR="$data_old"
+        fi
+    else
+        mkdir -p "$data_new"
+        export MACBOX_DATA_DIR="$data_new"
+    fi
+fi
+
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
 for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_TITLE_HOOKS MACBOX_KEYS_FILE MACBOX_PLUGINS_DIR MACBOX_HOME_DIR; do
     eval "val=\${$var:-}"
@@ -289,10 +343,7 @@ fi
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
 
-# Keep the default Wine prefix outside the repository so default %LOCALAPPDATA%
-# cache/data directories always satisfy MacBox's external-data policy.
 if [ "$WINE_IS_ARM64" = 1 ]; then
-    export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix-arm64}"
     d LMISXH_AKMOCL_EFLAGS 0
     d WINEMSYNC 1
     d FEX_MULTIBLOCK 1
@@ -300,7 +351,6 @@ if [ "$WINE_IS_ARM64" = 1 ]; then
     d FEX_DISABLEL2CACHE 1
     d FEX_DISKCACHEMAXFILESIZE 4294967296
 else
-    export WINEPREFIX="${WINEPREFIX:-$HOME/Library/Caches/macbox-gdk/wineprefix}"
     d WINEMSYNC 1
     export ROSETTA_ADVERTISE_AVX=1
 fi
@@ -331,28 +381,33 @@ while [ "$i" -lt "$count" ]; do
     fi
 done
 
+# One file per run of this script that uses the prefix (see end_prefix).
+SESSIONS="$WINEPREFIX/.macbox-sessions"
+mkdir -p "$SESSIONS"
+
 # Enable macOS Game Mode for the duration of this run (opt-out: MACBOX_GAME_MODE=0)
 # when `gamepolicyctl` is available and the user's policy is currently `automatic`,
-# restoring `auto` cleanly when the last session exits.
+# restoring `auto` when the last session exits. A flag file records that MacBox
+# turned it on, because the run that turned it on may not be the last to leave:
+# a second run starts with the policy already on and changes nothing, and the
+# first run can end before it. Whichever run leaves last restores the policy,
+# also after an earlier run that crashed.
+GAME_MODE_FLAG="$SESSIONS/.game-mode"
 GAMEPOLICYCTL=""
-GAME_MODE_SET=0
-if [ "${MACBOX_GAME_MODE:-1}" != 0 ]; then
-    for cand in \
-        "$(command -v gamepolicyctl 2>/dev/null || true)" \
-        /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl \
-        /Library/Developer/CommandLineTools/usr/bin/gamepolicyctl
-    do
-        if [ -n "$cand" ] && [ -x "$cand" ]; then
-            GAMEPOLICYCTL="$cand"
-            break
-        fi
-    done
-    if [ -n "$GAMEPOLICYCTL" ] \
-        && "$GAMEPOLICYCTL" game-mode status 2>/dev/null | grep -qi 'policy is currently automatic'; then
-        if "$GAMEPOLICYCTL" game-mode set on >/dev/null 2>&1; then
-            GAME_MODE_SET=1
-        fi
+for cand in \
+    "$(command -v gamepolicyctl 2>/dev/null || true)" \
+    /Applications/Xcode.app/Contents/Developer/usr/bin/gamepolicyctl \
+    /Library/Developer/CommandLineTools/usr/bin/gamepolicyctl
+do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        GAMEPOLICYCTL="$cand"
+        break
     fi
+done
+if [ "${MACBOX_GAME_MODE:-1}" != 0 ] && [ -n "$GAMEPOLICYCTL" ] \
+    && "$GAMEPOLICYCTL" game-mode status 2>/dev/null | grep -qi 'policy is currently automatic' \
+    && "$GAMEPOLICYCTL" game-mode set on >/dev/null 2>&1; then
+    : > "$GAME_MODE_FLAG"
 fi
 
 # Wine keeps its server and the prefix's service processes (winedevice.exe)
@@ -361,8 +416,6 @@ fi
 # script still uses the prefix. Only this Wine's server for this prefix is
 # asked to stop, so other prefixes and Wine installs keep running.
 WINESERVER="$(dirname "$WINE")/wineserver"
-SESSIONS="$WINEPREFIX/.macbox-sessions"
-mkdir -p "$SESSIONS"
 : > "$SESSIONS/$$"
 WINE_PID=""
 end_prefix() {
@@ -388,8 +441,9 @@ end_prefix() {
         kill -0 "${session##*/}" 2> /dev/null && return 0
         rm -f "$session"
     done
-    if [ "$GAME_MODE_SET" = 1 ] && [ -n "$GAMEPOLICYCTL" ]; then
+    if [ -f "$GAME_MODE_FLAG" ] && [ -n "$GAMEPOLICYCTL" ]; then
         "$GAMEPOLICYCTL" game-mode set auto >/dev/null 2>&1 || true
+        rm -f "$GAME_MODE_FLAG"
     fi
     [ -x "$WINESERVER" ] || return 0
     "$WINESERVER" -k 2> /dev/null || true
