@@ -1107,6 +1107,35 @@ impl Stream {
         *header |= Self::COPY_STENCIL_PLANE_BIT;
     }
 
+    /// Appends `other`'s commands, argument bytes and title-address fixups
+    /// (resolved again at submission, as this stream's own); `other` must
+    /// not be sealed yet, and has no dispatch cadence.
+    pub(crate) fn append(&mut self, other: &Stream) {
+        if other.commands == 0 {
+            return;
+        }
+        debug_assert!(other.dispatch_cadence.is_empty());
+        let (w, u) = (self.words.len(), self.bytes.len());
+        self.words.extend_from_slice(&other.words);
+        self.bytes.extend_from_slice(&other.bytes);
+        self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
+        self.fixups.extend(other.fixups.iter().map(|f| Fixup {
+            fix: match f.fix {
+                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Handle { word } => Fix::Handle { word: word + w },
+                Fix::Gpu { word } => Fix::Gpu { word: word + w },
+                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
+                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
+                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
+            },
+            ..*f
+        }));
+        self.commands += other.commands;
+        self.last_op = other.last_op + w;
+        self.last_kept = other.last_kept + u;
+        self.last_barrier = other.last_barrier;
+    }
+
     /// Commands recorded.
     #[cfg(test)]
     pub(crate) fn commands(&self) -> usize {
@@ -1284,6 +1313,34 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_appended_stream_keeps_its_fixups_and_argument_addresses() {
+        let mut part = Stream::default();
+        part.args(RenderStage::Mesh, (7, 8), &[0u8; 24]);
+        part.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x5000, len: 16 }]);
+        part.draw_mesh([2, 1, 1], [32, 1, 1]);
+        let mut s = Stream::default();
+        s.args(RenderStage::Fragment, (1, 2), &[1u8; 40]);
+        s.fix_bytes(&[ArgFix::Gpu { byte: 0, va: 0x1000, len: 8 }]);
+        let before = s.words().len();
+        s.append(&part);
+        s.append(&part);
+        assert_eq!(s.commands(), 5);
+        assert_eq!(&s.words()[before..before + part.words().len()], part.words());
+        let moved = |va: u64, _len: u64, _root: bool| (0, 0, 0, va + 0x100, None);
+        let (words, bytes) = s.resolved(moved).expect("moved");
+        let read = |unit: usize, byte: usize| unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u64>().read_unaligned() };
+        // 40 bytes take 3 units, then each copy of the 24-byte part 2 units.
+        assert_eq!(read(0, 0), 0x1100);
+        assert_eq!(read(3, 8), 0x5100);
+        assert_eq!(read(5, 8), 0x5100);
+        let base = bytes.as_ptr() as u64;
+        let addr = |at: usize| words[at + 2];
+        assert_eq!(addr(0), base);
+        assert_eq!(addr(before), base + 3 * 16);
+        assert_eq!(addr(before + part.words().len()), base + 5 * 16);
+    }
 
     #[test]
     fn cadence_filters_encoded_dispatches_without_rewriting_closed_stream() {
