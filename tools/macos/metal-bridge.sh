@@ -2199,6 +2199,7 @@ static void set_mouse_captured_main(int on, const char *reason)
 
 static void fps_overlay_toggle(void);
 static void fps_hud_cycle(void);
+static void post_toggle(void);
 
 static void install_mouse_monitor_main(void)
 {
@@ -2293,6 +2294,15 @@ static void install_mouse_monitor_main(void)
             && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption
                                         | NSEventModifierFlagControl | NSEventModifierFlagShift))) {
             if (!event.isARepeat) fps_hud_cycle();
+            return nil;
+        }
+        // fn+F9 (key code 101) turns the MACBOX_POST look off and on (F8 is the
+        // mouse release, which the title side reads).
+        if (event.type == NSEventTypeKeyDown
+            && event.keyCode == 101
+            && !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption
+                                        | NSEventModifierFlagControl | NSEventModifierFlagShift))) {
+            if (!event.isARepeat) post_toggle();
             return nil;
         }
         if (!mouse_pad_enabled()) return event;
@@ -3080,6 +3090,12 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
     os_unfair_lock_unlock(&hud_lock);
 }
+
+// `MACBOX_POST` (film grain, vignette, grading, retro looks) follows, from
+// tools/macos/metal-bridge-post.sh.
+OBJC
+sh "$(dirname "$0")/metal-bridge-post.sh"
+cat <<'OBJC'
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
@@ -4270,9 +4286,7 @@ static void *ap_worker_main(void *unused)
                     [ienc setViewport:ivp];
                     [ienc setScissorRect:isc];
                 }
-                [ienc setRenderPipelineState:job.pipe];
-                [ienc setFragmentTexture:job.out_c atIndex:0];
-                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                present_picture(ienc, job.pipe, job.out_c, &ivp);
                 if (job.ov_c && overlay_pipeline) {
                     [ienc setRenderPipelineState:overlay_pipeline];
                     [ienc setFragmentTexture:job.ov_c atIndex:0];
@@ -4319,9 +4333,7 @@ static void *ap_worker_main(void *unused)
                     [renc setViewport:rvp];
                     [renc setScissorRect:rsc];
                 }
-                [renc setRenderPipelineState:job.pipe];
-                [renc setFragmentTexture:job.cur_c atIndex:0];
-                [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                present_picture(renc, job.pipe, job.cur_c, &rvp);
                 if (job.ov_c && overlay_pipeline) {
                     [renc setRenderPipelineState:overlay_pipeline];
                     [renc setFragmentTexture:job.ov_c atIndex:0];
@@ -4983,9 +4995,7 @@ static NTSTATUS present(void *p)
                                     [ienc setViewport:ivp];
                                     [ienc setScissorRect:isc];
                                 }
-                                [ienc setRenderPipelineState:pipeline];
-                                [ienc setFragmentTexture:shown_c atIndex:0];
-                                [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                                present_picture(ienc, pipeline, shown_c, &ivp);
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
                                     [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
@@ -5112,9 +5122,7 @@ static NTSTATUS present(void *p)
             [encoder setScissorRect:sc];
         }
         if (pipeline) {
-            [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:present_src atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            present_picture(encoder, pipeline, present_src, &vp);
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
                 [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
