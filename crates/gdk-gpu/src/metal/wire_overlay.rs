@@ -31,6 +31,8 @@
 //!   distance (0: off, the default; reversed depth only).
 //! - `MACBOX_WIRE_OVERLAY_JITTER=1|-1|0`: remove the upscaler's jitter from
 //!   the replay (1, default), add it (-1, if the sign is wrong), or keep it (0).
+//! - `MACBOX_WIRE_OVERLAY_REPLAY=0` (debugging): keep the draws (and skip
+//!   them in the G-buffer) but never replay them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -284,7 +286,9 @@ fn put_u32(b: &mut [u8], at: usize, v: u32) {
 /// nothing to draw (or no pipeline for it).
 pub(crate) fn replay(s: &mut Stream, t: &Target) -> bool {
     let caps = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
-    if caps.is_empty() {
+    // `MACBOX_WIRE_OVERLAY_REPLAY=0` (debugging): keep and drop, no replay.
+    static REPLAY: OnceLock<bool> = OnceLock::new();
+    if caps.is_empty() || !*REPLAY.get_or_init(|| !std::env::var("MACBOX_WIRE_OVERLAY_REPLAY").is_ok_and(|v| v.trim() == "0")) {
         return false;
     }
     let Some(m) = super::metal() else { return false };
@@ -299,7 +303,7 @@ pub(crate) fn replay(s: &mut Stream, t: &Target) -> bool {
     let n = REPLAYS.fetch_add(1, Ordering::Relaxed) + 1;
     let replayed = REPLAYED.fetch_add(items.len() as u64, Ordering::Relaxed) + items.len() as u64;
     if n == 1 || n % 600 == 0 {
-        tracing::info!(
+        tracing::warn!(
             upscales = n,
             wires_this_frame = items.len(),
             overlay_draws = draws,
