@@ -73,6 +73,8 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
                     DebugBreak();
                 }
             }
+            // Nor does it run the hook that stops the GPU.
+            crate::crash::run_fatal_exit_hook();
             std::process::abort();
         }
     }

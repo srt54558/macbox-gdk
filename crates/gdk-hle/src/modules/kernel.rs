@@ -299,9 +299,10 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     }
 }
 
-/// See [`exit`]; only the current process is logged.
+/// See [`exit`]; only the current process is logged, by its pseudo handle or
+/// a real one.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
-    if process as isize == -1 {
+    if host::is_own_process(process) {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
         recorder_ending();
     }
@@ -856,6 +857,12 @@ mod host {
         unsafe { crt_abort() }
     }
 
+    pub(super) fn is_own_process(process: *mut c_void) -> bool {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessId};
+        // SAFETY: plain queries; a bad handle gives 0, which is no process's id.
+        process as isize == -1 || unsafe { GetProcessId(process) == GetCurrentProcessId() }
+    }
+
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
@@ -982,6 +989,10 @@ mod host {
 
     pub(super) fn abort() -> ! {
         std::process::abort()
+    }
+
+    pub(super) fn is_own_process(process: *mut c_void) -> bool {
+        process as isize == -1
     }
 
     pub(super) fn terminate_process(_: *mut c_void, code: u32) -> i32 {

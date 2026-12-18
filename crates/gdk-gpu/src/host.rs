@@ -283,7 +283,10 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     tracing::error!("{text}");
     match ON_FAILURE.get() {
         Some(report) => report(&text),
-        None => std::process::abort(),
+        None => {
+            crate::shutdown();
+            std::process::abort()
+        }
     }
 }
 

@@ -100,7 +100,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 41
+#define ABI 42
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -167,14 +167,65 @@ static int residency_recent_added;
 static u64 residency_recent_removed;
 static int residency_flush_removals;
 static _Atomic int gpu_revoked;
+// Set by the stop once the GPU has finished all our work: from then on every
+// wait answers at once.
 static _Atomic int gpu_stopping;
 static _Atomic int residency_ended;
 static os_unfair_lock shared_event_lock = OS_UNFAIR_LOCK_INIT;
 static inline int gpu_dead(void)
 {
-    return atomic_load_explicit(&gpu_stopping, memory_order_acquire)
-        || atomic_load_explicit(&gpu_revoked, memory_order_acquire);
+    return atomic_load_explicit(&gpu_stopping, memory_order_acquire);
 }
+// The GPU's life cycle (docs/gpu-lifecycle.md): one start (`init`), one way in
+// (the gate and `commit_tracked`/`commit_tracked4`) and one way out
+// (`stop_gpu`), for Metal 3 and Metal 4 alike.
+enum { LIFE_IDLE, LIFE_STARTING, LIFE_RUNNING, LIFE_FAILED, LIFE_STOPPED };
+static pthread_mutex_t life_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t life_cv = PTHREAD_COND_INITIALIZER;
+static int life_state;      // LIFE_*, under `life_lock`
+static int stop_claimed;    // a stop was asked for, under `life_lock`
+static pthread_t life_starter;
+// The gate: a closed flag and a count of threads inside. A thread enters
+// before it takes a submit lock or reserves a serial or an event value. Both
+// are sequentially consistent: a thread either sees the closed gate or is
+// seen by the stop. Closed until the start has made everything.
+static _Atomic int gate_closed = 1;
+static _Atomic long gate_inside;
+static _Atomic u64 gate_left;
+// From here on the commit functions refuse everything, also from a thread
+// that was stuck inside the gate.
+static _Atomic int commits_sealed;
+static void gate_leave(void)
+{
+    atomic_fetch_add(&gate_left, 1);
+    atomic_fetch_sub(&gate_inside, 1);
+}
+static int gate_enter(void)
+{
+    atomic_fetch_add(&gate_inside, 1);
+    if (atomic_load(&gate_closed)) {
+        gate_leave();
+        return 0;
+    }
+    return 1;
+}
+static void gate_scope_end(int *entered)
+{
+    if (*entered) gate_leave();
+    *entered = 0;
+}
+// A thread's stay inside the gate, ended on every way out of the scope.
+#define GATE_SCOPE(name) __attribute__((cleanup(gate_scope_end))) int name = 0
+// The answer to refused work is held until the GPU is idle: the title may
+// reuse memory that earlier work still reads once it is told "done".
+static void wait_gpu_released(void)
+{
+    pthread_mutex_lock(&life_lock);
+    while (life_state != LIFE_STOPPED) pthread_cond_wait(&life_cv, &life_lock);
+    pthread_mutex_unlock(&life_lock);
+}
+static void stop_gpu(const char *why);
+static void stop_gpu_async(const char *why);
 static int bump_shared_event(id<MTLSharedEvent> ev, u64 target)
 {
     if (!ev || target == 0) return 0;
@@ -183,6 +234,199 @@ static int bump_shared_event(id<MTLSharedEvent> ev, u64 target)
     if (ev.signaledValue < target) { ev.signaledValue = target; bumped = 1; }
     os_unfair_lock_unlock(&shared_event_lock);
     return bumped;
+}
+// Every command buffer the bridge commits is counted until its completion
+// handler has run. The serial events cover only the last command buffer of
+// a submit: the cuts of a submit that stopped half way (`gpu_dead()`), the
+// present and the MetalFX command buffers signal no serial, so a teardown
+// that judged "drained" by the serials alone could end residency, free the
+// heaps and let the process exit under queued work. A process that exits
+// like that can stay behind as an unkillable zombie, its submission thread
+// asleep in the kernel on a full work queue, with the GPU held busy until a
+// reboot. The stop waits for this count; the table also feeds a watchdog
+// that names a command buffer the GPU does not finish.
+//   MACBOX_METAL_CB_WATCHDOG_S=<s>       report one older than this (10, 0: off)
+//   MACBOX_METAL_CB_WATCHDOG_ABORT=1     then stop the GPU and exit
+#define CBT_SLOTS 1024
+struct cbt_slot { _Atomic u64 since_ns; const char *_Atomic label; _Atomic u64 serial; };
+static struct cbt_slot cbt_table[CBT_SLOTS];
+static _Atomic long cbt_inflight;
+static _Atomic u64 cbt_committed, cbt_finished, cbt_refused;
+static _Atomic unsigned cbt_next;
+// Test switch: the next commit waits this long first, inside the gate.
+static _Atomic u64 test_commit_pause_ms;
+static _Atomic int cbt_watch_started;
+static inline u64 cbt_now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static long cbt_env_long(const char *name, long dflt)
+{
+    const char *v = getenv(name);
+    if (!v || !v[0]) return dflt;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    return (end && end != v && n >= 0) ? n : dflt;
+}
+// The oldest command buffer in flight: its age in ns (0: none), label and serial.
+static u64 cbt_oldest(const char **label, u64 *serial)
+{
+    u64 now = cbt_now_ns(), best = 0;
+    for (int i = 0; i < CBT_SLOTS; i++) {
+        u64 t = atomic_load_explicit(&cbt_table[i].since_ns, memory_order_acquire);
+        if (!t || t > now) continue;
+        if (now - t > best) {
+            best = now - t;
+            if (label) *label = atomic_load_explicit(&cbt_table[i].label, memory_order_relaxed);
+            if (serial) *serial = atomic_load_explicit(&cbt_table[i].serial, memory_order_relaxed);
+        }
+    }
+    return best;
+}
+static void *cbt_watch_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("macbox metal cb watchdog");
+    u64 limit_ns = (u64)cbt_env_long("MACBOX_METAL_CB_WATCHDOG_S", 10) * 1000000000ull;
+    int abort_on = cbt_env_long("MACBOX_METAL_CB_WATCHDOG_ABORT", 0) == 1;
+    u64 next_report_ns = limit_ns;
+    int said = 0;
+    for (;;) {
+        usleep(500000);
+        const char *label = NULL;
+        u64 serial = 0;
+        u64 age = cbt_oldest(&label, &serial);
+        if (age < limit_ns) {
+            if (said) {
+                fprintf(stderr, "macbox_metal: gpu watchdog: the GPU finished the late command buffer; %ld in flight\n",
+                        atomic_load(&cbt_inflight));
+                fflush(stderr);
+            }
+            said = 0;
+            next_report_ns = limit_ns;
+            continue;
+        }
+        if (age < next_report_ns) continue;
+        next_report_ns = age + (said < 6 ? 10000000000ull : 60000000000ull);
+        said++;
+        fprintf(stderr, "macbox_metal: gpu watchdog: command buffer \"%s\" (serial %llu) has been on the GPU for %.1f s; "
+                "%ld in flight, %llu committed so far. The GPU is not finishing this work%s\n",
+                label ? label : "?", (unsigned long long)serial, age * 1e-9, atomic_load(&cbt_inflight),
+                (unsigned long long)atomic_load(&cbt_committed),
+                abort_on ? "; stopping the GPU and exiting once it is done" : " (MACBOX_METAL_CB_WATCHDOG_ABORT=1 exits here)");
+        fflush(stderr);
+        if (abort_on && said == 1) {
+            @autoreleasepool {
+                stop_gpu("gpu watchdog");
+            }
+            _exit(86);
+        }
+    }
+    return NULL;
+}
+static void cbt_start_watch(void)
+{
+    if (atomic_exchange(&cbt_watch_started, 1) != 0) return;
+    if (cbt_env_long("MACBOX_METAL_CB_WATCHDOG_S", 10) == 0) return;
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_create(&th, &attr, cbt_watch_thread, NULL);
+    pthread_attr_destroy(&attr);
+}
+// Counts a command buffer about to be committed; the slot goes to `cbt_end`.
+static int cbt_begin(const char *label, u64 serial)
+{
+    if (__builtin_expect(!atomic_load_explicit(&cbt_watch_started, memory_order_relaxed), 0)) cbt_start_watch();
+    atomic_fetch_add(&cbt_inflight, 1);
+    u64 now = cbt_now_ns();
+    unsigned at = atomic_fetch_add_explicit(&cbt_next, 1, memory_order_relaxed);
+    for (unsigned n = 0; n < 16; n++) {
+        unsigned i = (at + n) % CBT_SLOTS;
+        u64 empty = 0;
+        if (atomic_compare_exchange_strong(&cbt_table[i].since_ns, &empty, now)) {
+            atomic_store_explicit(&cbt_table[i].label, label, memory_order_relaxed);
+            atomic_store_explicit(&cbt_table[i].serial, serial, memory_order_relaxed);
+            return (int)i;
+        }
+    }
+    return -1; // counted, not listed
+}
+static void cbt_end(int slot)
+{
+    if (slot >= 0) atomic_store_explicit(&cbt_table[slot].since_ns, 0, memory_order_release);
+    atomic_fetch_add(&cbt_finished, 1);
+    atomic_fetch_sub(&cbt_inflight, 1);
+}
+// Counts a command buffer, then checks for a stop: the stop seals first and
+// reads the count after, so either it waits for this one or this one is
+// refused. `release`: the one that frees `queue_order_fast`'s waiters, which
+// the stop itself needs. The slot goes to `*slot`; 0 when refused.
+static int commit_admit(const char *label, u64 serial, int release, int *slot)
+{
+    if (__builtin_expect(atomic_load_explicit(&test_commit_pause_ms, memory_order_relaxed) != 0, 0))
+        usleep((useconds_t)(atomic_exchange(&test_commit_pause_ms, 0) * 1000));
+    *slot = cbt_begin(label, serial);
+    if (__builtin_expect(atomic_load(&commits_sealed) && !release, 0)) {
+        if (*slot >= 0) atomic_store_explicit(&cbt_table[*slot].since_ns, 0, memory_order_release);
+        atomic_fetch_add(&cbt_refused, 1);
+        atomic_fetch_sub(&cbt_inflight, 1);
+        return 0;
+    }
+    atomic_fetch_add_explicit(&cbt_committed, 1, memory_order_relaxed);
+    return 1;
+}
+// gpu-commit-begin: the only code that commits GPU work. A test
+// (crates/gdk-gpu/tests/bridge_commits.rs) fails if any other code does.
+static int commit_counted(id<MTLCommandBuffer> cb, const char *label, u64 serial, int release)
+{
+    if (!cb) return 1;
+    int slot;
+    if (!commit_admit(label, serial, release, &slot)) return 0;
+    // Added last, so it runs after the caller's own handlers.
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)done;
+        cbt_end(slot);
+    }];
+    [cb commit];
+    return 1;
+}
+#if MACBOX_HAVE_MTL4
+// The event waits and signals around a Metal 4 commit are operations on the
+// queue, so they belong to the commit: refused work does none of them.
+struct m4_sync { id<MTLEvent> ev; u64 value; };
+enum { M4_SYNC_MAX = 8 };
+struct m4_commit { struct m4_sync waits[M4_SYNC_MAX], signals[M4_SYNC_MAX], after; int nwaits, nsignals; };
+static void m4_wait_for(struct m4_commit *c, id<MTLEvent> ev, u64 value)
+{
+    if (ev && c->nwaits < M4_SYNC_MAX) c->waits[c->nwaits++] = (struct m4_sync){ ev, value };
+}
+static void m4_then_signal(struct m4_commit *c, id<MTLEvent> ev, u64 value)
+{
+    if (ev && c->nsignals < M4_SYNC_MAX) c->signals[c->nsignals++] = (struct m4_sync){ ev, value };
+}
+static int commit_tracked4(id<MTL4CommandQueue> q, id<MTL4CommandBuffer> cb, const struct m4_commit *sync,
+                           const char *label, u64 serial, void (^done)(id<MTL4CommitFeedback>)) API_AVAILABLE(macos(26.0))
+{
+    int slot;
+    if (!commit_admit(label, serial, 0, &slot)) return 0;
+    MTL4CommitOptions *opts = [MTL4CommitOptions new];
+    [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        done(fb);
+        cbt_end(slot);
+    }];
+    for (int i = 0; i < sync->nwaits; i++) [q waitForEvent:sync->waits[i].ev value:sync->waits[i].value];
+    [q commit:&cb count:1 options:opts];
+    for (int i = 0; i < sync->nsignals; i++) [q signalEvent:sync->signals[i].ev value:sync->signals[i].value];
+    if (sync->after.ev) [q waitForEvent:sync->after.ev value:sync->after.value];
+    return 1;
+}
+#endif
+// gpu-commit-end
+// Commits `cb`, counted until its completion handlers have run. 0: refused,
+// the stop has begun to wait for the GPU; nothing was committed, so the
+// caller takes back what it reserved and tells nobody that the work is done.
+static int commit_tracked(id<MTLCommandBuffer> cb, const char *label, u64 serial)
+{
+    return commit_counted(cb, label, serial, 0);
 }
 // Command buffers on `queue` wait for the one before through
 // `queue_order_fast`, a plain MTLEvent: a wait on the MTLSharedEvent leaves
@@ -215,25 +459,25 @@ static int order_release(u64 seq)
     id<MTLCommandBuffer> r = [order_recovery_queue commandBuffer];
     if (!r) return bumped;
     [r encodeSignalEvent:queue_order_fast value:top];
-    [r commit];
+    commit_counted(r, "order-recovery", top, 1);
     return bumped;
 }
-static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
-static void install_signal_teardown_once(void);
+// Takes back an order value of work that was refused. The caller still holds
+// the lock it reserved the value under, so nothing waits for it yet.
+static void order_take_back(u64 *seq, u64 value)
+{
+    if (value && *seq == value) *seq = value - 1;
+}
+static void install_signal_stop_once(void);
 static void gpu_error(NSError *e)
 {
     if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
         && e.code == MTLCommandBufferErrorAccessRevoked
         && atomic_exchange(&gpu_revoked, 1) == 0) {
-        atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
         fprintf(stderr, "macbox_metal: macOS revoked this process's GPU access after repeated GPU errors; "
-                "stopping submissions, unblocking events, and ending residency\n");
+                "stopping the GPU\n");
         fflush(stderr);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                teardown_gpu_state("GPU access revoked", 0, NULL, NULL, NULL);
-            }
-        });
+        stop_gpu_async("GPU access revoked");
     }
 }
 static NSString *const WRAP_LABEL = @"wrap";
@@ -842,8 +1086,8 @@ static void mark_serial_done(u64 serial)
     os_unfair_lock_lock(&done_lock);
     if (serial > done_contiguous) {
         u64 diff = serial - done_contiguous - 1;
-        if (gpu_dead() && (diff >= 1024 || done_window_failed)) {
-            // Teardown deliberately unblocks all outstanding work.
+        if (gpu_dead()) {
+            // The GPU is idle: everything up to here is done or was refused.
             done_contiguous = serial;
             memset(done_bits, 0, done_words * sizeof(*done_bits));
             done_pending = 0;
@@ -1846,9 +2090,120 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 
 static void mfx_fg_init(void);
 
-// 0: the device, its queue, the completion event and the residency set,
-// made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks, host_flags; char cache[1024]; char name[64]; char err[128]; u64 archive_write; u64 gpu_family; };
+// 0: the one start of the GPU: the device and everything the chosen settings
+// need, on Metal 3 and Metal 4, made once and completely or not at all.
+// `completion` and `errors` are PE words this library writes.
+// `test_hooks`: bit 0 fails the next archive save, bit 1 allows the test
+// operations of `lifecycle`, bits 8-15 fail that step of the start.
+// `features`: bit 0, hardware ray tracing is on.
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks, host_flags; char cache[1024]; char name[64]; char err[128]; u64 archive_write; u64 gpu_family; u64 features; };
+static int async_present_enabled(void);
+static int mfx_fg_enabled;
+static int ap_start(void);
+static int rt_start(void);
+static int mtl4_cmd_start(int fail);
+static void release_failed_start(void);
+static int test_ops_allowed;
+static int start_step, start_fail_at;
+static int start_step_ok(int made)
+{
+    return ++start_step != start_fail_at && made;
+}
+#define START_STEP(what, made) if (!start_step_ok(made)) { *failed = (what); return 0; }
+static int make_gpu_objects(const struct init_args *a, const char **failed)
+{
+    START_STEP("device", (device = MTLCreateSystemDefaultDevice()) != nil)
+    START_STEP("command queue", (queue = [device newCommandQueueWithMaxCommandBufferCount:256]) != nil)
+    START_STEP("completion event", (event = [device newSharedEvent]) != nil)
+    START_STEP("order event", (queue_order_event = [device newSharedEvent]) != nil)
+    // Without these two the shared event orders the queue.
+    const char *so = getenv("MACBOX_METAL_SHARED_ORDER");
+    if (!(so && so[0] == '1')) {
+        queue_order_fast = [device newEvent];
+        order_recovery_queue = [device newCommandQueue];
+        if (!order_recovery_queue) queue_order_fast = nil;
+        if (!queue_order_fast) order_recovery_queue = nil;
+    }
+    const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
+    async_compute_on = (ac && strcmp(ac, "1") == 0);
+    if (async_compute_on) {
+        compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
+        compute_event = [device newSharedEvent];
+        compute_order_event = [device newSharedEvent];
+    }
+    START_STEP("compute queue", !async_compute_on || (compute_queue && compute_event && compute_order_event))
+    fence = [device newFence];
+    rfence = [device newFence];
+    START_STEP("fences", fence && rfence)
+    MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+    rd.label = @"macbox";
+    rd.initialCapacity = 512;
+    NSError *e = nil;
+    const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
+    if (pcbr && pcbr[0] == '1' && pcbr[1] == '\0') per_cb_residency = 1;
+    // Detached residency (`MACBOX_METAL_RESIDENCY_DETACH=1`, normally on):
+    // keep sets resident via `requestResidency` instead of attaching to `queue`,
+    // avoiding macOS IOGPU's `wired + set_size` double-count unwire/rewire stalls
+    // once the working set crosses half the wired limit. With GPU
+    // validation, detached sets can leave indirect resources unrecognized;
+    // default to queue attachment while respecting an explicit override.
+    const char *rdet = getenv("MACBOX_METAL_RESIDENCY_DETACH");
+    const char *validation = getenv("MTL_SHADER_VALIDATION");
+    int gpu_validation = validation && strcmp(validation, "1") == 0;
+    residency_detach = (!per_cb_residency)
+        && (rdet ? strcmp(rdet, "0") != 0 : !gpu_validation);
+    if (!rdet && gpu_validation && !per_cb_residency)
+        fprintf(stderr, "macbox_metal: attaching residency sets to the queue for GPU validation\n");
+    const char *rkeep = getenv("MACBOX_METAL_RESIDENCY_KEEP");
+    if (rkeep && rkeep[0]) {
+        long ms = strtol(rkeep, NULL, 10);
+        residency_keep_ns = ms > 0 ? (u64)ms * 1000000ull : 0;
+    }
+    residency = [device newResidencySetWithDescriptor:rd error:&e];
+    MTLResidencySetDescriptor *rdw = [MTLResidencySetDescriptor new];
+    rdw.label = @"macbox_wraps";
+    rdw.initialCapacity = 2048;
+    residency_wraps = [device newResidencySetWithDescriptor:rdw error:&e];
+    MTLResidencySetDescriptor *rdr = [MTLResidencySetDescriptor new];
+    rdr.label = @"macbox_recent";
+    rdr.initialCapacity = 256;
+    residency_recent = [device newResidencySetWithDescriptor:rdr error:&e];
+    MTLResidencySetDescriptor *rdrt = [MTLResidencySetDescriptor new];
+    rdrt.label = @"macbox_rt";
+    rdrt.initialCapacity = 2048;
+    residency_rt = [device newResidencySetWithDescriptor:rdrt error:&e];
+    START_STEP("residency sets", residency && residency_wraps && residency_recent && residency_rt)
+    [residency requestResidency];
+    [residency_wraps requestResidency];
+    [residency_recent requestResidency];
+    if (residency_rt) [residency_rt requestResidency];
+    residency_last_keep_ns = now_ns();
+    if (!per_cb_residency && !residency_detach) {
+        [queue addResidencySet:residency];
+        [queue addResidencySet:residency_wraps];
+        [queue addResidencySet:residency_recent];
+        if (compute_queue) {
+            [compute_queue addResidencySet:residency];
+            [compute_queue addResidencySet:residency_wraps];
+            [compute_queue addResidencySet:residency_recent];
+        }
+    }
+    // Acceleration structures stay attached in every mode: a
+    // dispatch reaches instanced BLASes only through the TLAS, and
+    // `requestResidency` alone leaves them unread (every ray
+    // misses once a BLAS outgrows a few dozen triangles). The set
+    // holds only RT structures and headers, so it stays small.
+    if (residency_rt) {
+        [queue addResidencySet:residency_rt];
+        if (compute_queue) [compute_queue addResidencySet:residency_rt];
+    }
+    mfx_fg_init();
+    START_STEP("ray tracing queue", !(a->features & 1) || !device.supportsRaytracing || rt_start())
+    START_STEP("present worker", !(mfx_fg_enabled && async_present_enabled()) || ap_start())
+    // Metal 3 does the work if Metal 4 cannot be set up.
+    (void)mtl4_cmd_start(!start_step_ok(1));
+    return 1;
+}
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1858,102 +2213,53 @@ static NTSTATUS init(void *p)
             a->abi = ABI;
             return 0;
         }
+        pthread_mutex_lock(&life_lock);
+        while (life_state == LIFE_STARTING) pthread_cond_wait(&life_cv, &life_lock);
+        int start = life_state != LIFE_RUNNING;
+        if (stop_claimed || life_state == LIFE_STOPPED) {
+            pthread_mutex_unlock(&life_lock);
+            SAY(a->err, "the GPU has been shut down");
+            return 0;
+        }
+        if (start) {
+            life_state = LIFE_STARTING;
+            life_starter = pthread_self();
+        }
+        pthread_mutex_unlock(&life_lock);
         // Test switch (bit 0): the next shard save fails once, to test rescue/replay.
         archive_fail_next_save = (a->test_hooks & 1) != 0;
-        if (!device) {
+        if (start) {
+            test_ops_allowed = (a->test_hooks & 2) != 0;
+            start_fail_at = (int)((a->test_hooks >> 8) & 0xff);
+            start_step = 0;
             if (error_info_level() >= 2)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
-            device = MTLCreateSystemDefaultDevice();
-            install_signal_teardown_once();
-            queue = [device newCommandQueueWithMaxCommandBufferCount:256];
-            event = [device newSharedEvent];
-            queue_order_event = [device newSharedEvent];
-            const char *so = getenv("MACBOX_METAL_SHARED_ORDER");
-            if (!(so && so[0] == '1')) {
-                queue_order_fast = [device newEvent];
-                order_recovery_queue = [device newCommandQueue];
-                if (!order_recovery_queue) queue_order_fast = nil;
+            // First, so a signal during the start waits for it to end.
+            install_signal_stop_once();
+            const char *failed = NULL;
+            int made = make_gpu_objects(a, &failed);
+            if (made) {
+                prebuild_init_flag = (a->archive_write & 2) != 0;
+                init_cache(a->cache, (a->archive_write & 1) != 0);
+                os_health_init();
+            } else {
+                fprintf(stderr, "macbox_metal: the GPU did not start: no %s; released what was made\n", failed);
+                fflush(stderr);
+                release_failed_start();
+                SAY(a->err, "no Metal %s", failed);
             }
-            const char *ac = getenv("MACBOX_METAL_ASYNC_COMPUTE");
-            async_compute_on = (ac && strcmp(ac, "1") == 0);
-            if (async_compute_on) {
-                compute_queue = [device newCommandQueueWithMaxCommandBufferCount:128];
-                compute_event = [device newSharedEvent];
-                compute_order_event = [device newSharedEvent];
+            pthread_mutex_lock(&life_lock);
+            // A stop that gave up waiting for this start has ended the life cycle.
+            if (life_state == LIFE_STARTING) life_state = made ? LIFE_RUNNING : LIFE_FAILED;
+            int open = made && !stop_claimed;
+            if (open) atomic_store(&gate_closed, 0);
+            pthread_cond_broadcast(&life_cv);
+            pthread_mutex_unlock(&life_lock);
+            if (!made) return 0;
+            if (!open) {
+                SAY(a->err, "the GPU is being shut down");
+                return 0;
             }
-            fence = [device newFence];
-            rfence = [device newFence];
-            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-            rd.label = @"macbox";
-            rd.initialCapacity = 512;
-            NSError *e = nil;
-            const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
-            if (pcbr && pcbr[0] == '1' && pcbr[1] == '\0') per_cb_residency = 1;
-            // Detached residency (`MACBOX_METAL_RESIDENCY_DETACH=1`, normally on):
-            // keep sets resident via `requestResidency` instead of attaching to `queue`,
-            // avoiding macOS IOGPU's `wired + set_size` double-count unwire/rewire stalls
-            // once the working set crosses half the wired limit. With GPU
-            // validation, detached sets can leave indirect resources unrecognized;
-            // default to queue attachment while respecting an explicit override.
-            const char *rdet = getenv("MACBOX_METAL_RESIDENCY_DETACH");
-            const char *validation = getenv("MTL_SHADER_VALIDATION");
-            int gpu_validation = validation && strcmp(validation, "1") == 0;
-            residency_detach = (!per_cb_residency)
-                && (rdet ? strcmp(rdet, "0") != 0 : !gpu_validation);
-            if (!rdet && gpu_validation && !per_cb_residency)
-                fprintf(stderr, "macbox_metal: attaching residency sets to the queue for GPU validation\n");
-            const char *rkeep = getenv("MACBOX_METAL_RESIDENCY_KEEP");
-            if (rkeep && rkeep[0]) {
-                long ms = strtol(rkeep, NULL, 10);
-                residency_keep_ns = ms > 0 ? (u64)ms * 1000000ull : 0;
-            }
-            residency = [device newResidencySetWithDescriptor:rd error:&e];
-            MTLResidencySetDescriptor *rdw = [MTLResidencySetDescriptor new];
-            rdw.label = @"macbox_wraps";
-            rdw.initialCapacity = 2048;
-            residency_wraps = [device newResidencySetWithDescriptor:rdw error:&e];
-            MTLResidencySetDescriptor *rdr = [MTLResidencySetDescriptor new];
-            rdr.label = @"macbox_recent";
-            rdr.initialCapacity = 256;
-            residency_recent = [device newResidencySetWithDescriptor:rdr error:&e];
-            MTLResidencySetDescriptor *rdrt = [MTLResidencySetDescriptor new];
-            rdrt.label = @"macbox_rt";
-            rdrt.initialCapacity = 2048;
-            residency_rt = [device newResidencySetWithDescriptor:rdrt error:&e];
-            if (residency && residency_wraps && residency_recent) {
-                [residency requestResidency];
-                [residency_wraps requestResidency];
-                [residency_recent requestResidency];
-                if (residency_rt) [residency_rt requestResidency];
-                residency_last_keep_ns = now_ns();
-                if (!per_cb_residency && !residency_detach) {
-                    [queue addResidencySet:residency];
-                    [queue addResidencySet:residency_wraps];
-                    [queue addResidencySet:residency_recent];
-                    if (compute_queue) {
-                        [compute_queue addResidencySet:residency];
-                        [compute_queue addResidencySet:residency_wraps];
-                        [compute_queue addResidencySet:residency_recent];
-                    }
-                }
-                // Acceleration structures stay attached in every mode: a
-                // dispatch reaches instanced BLASes only through the TLAS, and
-                // `requestResidency` alone leaves them unread (every ray
-                // misses once a BLAS outgrows a few dozen triangles). The set
-                // holds only RT structures and headers, so it stays small.
-                if (residency_rt) {
-                    [queue addResidencySet:residency_rt];
-                    if (compute_queue) [compute_queue addResidencySet:residency_rt];
-                }
-            }
-            prebuild_init_flag = (a->archive_write & 2) != 0;
-            init_cache(a->cache, (a->archive_write & 1) != 0);
-            os_health_init();
-            mfx_fg_init();
-        }
-        if (!device || !queue || !event || !queue_order_event || !fence || !residency || !residency_wraps || !residency_recent) {
-            SAY(a->err, "no Metal device, queue, event or residency set");
-            return 0;
         }
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
@@ -4338,6 +4644,7 @@ static u64 ap_slot_done_val[2];
 static pthread_mutex_t ap_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ap_cv = PTHREAD_COND_INITIALIZER;
 static int ap_started;
+static int ap_quit;     // the worker ends; only for a start that failed
 static int ap_has_job;
 static int ap_working;
 static struct ap_job ap_pending;
@@ -4377,7 +4684,13 @@ static void *ap_worker_main(void *unused)
     for (;;) {
         struct ap_job job;
         pthread_mutex_lock(&ap_lock);
-        while (!ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
+        while (!ap_has_job && !ap_quit) pthread_cond_wait(&ap_cv, &ap_lock);
+        if (ap_quit) {
+            ap_started = 0;
+            pthread_cond_broadcast(&ap_cv);
+            pthread_mutex_unlock(&ap_lock);
+            return NULL;
+        }
         job = ap_pending;
         ap_pending.out_c = nil;
         ap_pending.cur_c = nil;
@@ -4391,7 +4704,16 @@ static void *ap_worker_main(void *unused)
         pthread_mutex_unlock(&ap_lock);
 
         @autoreleasepool {
-            if (gpu_dead()) {
+            // The drawables first: `nextDrawable` can wait for a second, and the
+            // stop waits for every thread inside the gate.
+            int stopped = atomic_load(&gate_closed);
+            id<CAMetalDrawable> d_interp = layer && !stopped ? [layer nextDrawable] : nil;
+            id<CAMetalDrawable> d_real = d_interp ? [layer nextDrawable] : nil;
+            GATE_SCOPE(inside);
+            inside = gate_enter();
+            if (!inside) {
+                d_interp = nil;
+                d_real = nil;
                 if (job.done_val > 0) bump_shared_event(ap_done_ev, job.done_val);
                 job.out_c = nil;
                 job.cur_c = nil;
@@ -4404,8 +4726,7 @@ static void *ap_worker_main(void *unused)
                 pthread_mutex_unlock(&ap_lock);
                 continue;
             }
-            id<CAMetalDrawable> d_interp = layer ? [layer nextDrawable] : nil;
-            id<CAMetalDrawable> d_real = layer ? [layer nextDrawable] : nil;
+            int signals_done = 0;
             if (d_interp && d_real && ap_queue) {
                 // 1) Interpolated frame
                 id<MTLTexture> itarget = d_interp.texture;
@@ -4454,7 +4775,7 @@ static void *ap_worker_main(void *unused)
                 track_drawable_gpu(cb1);
                 fgp_watch(d_interp, 1, 0.0);
                 [cb1 presentDrawable:d_interp];
-                [cb1 commit];
+                commit_tracked(cb1, "async-present-1", 0);
 
                 // 2) Paced real frame
                 id<MTLTexture> rtarget = d_real.texture;
@@ -4510,7 +4831,7 @@ static void *ap_worker_main(void *unused)
                 track_drawable_gpu(cb2);
                 fgp_watch(d_real, 2, job.pace_dt);
                 [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
-                [cb2 commit];
+                signals_done = commit_tracked(cb2, "async-present-2", 0);
             } else if (ap_queue) {
                 // Always advance ap_done_ev so ring-slot waits on `queue` never stall.
                 id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
@@ -4522,8 +4843,9 @@ static void *ap_worker_main(void *unused)
                         bump_shared_event(ap_done_ev, done_v);
                     }
                 }];
-                [cb_nop commit];
+                signals_done = commit_tracked(cb_nop, "async-present-nop", 0);
             }
+            if (!signals_done) bump_shared_event(ap_done_ev, job.done_val);
             job.out_c = nil;
             job.cur_c = nil;
             job.ov_c = nil;
@@ -4539,12 +4861,12 @@ static void *ap_worker_main(void *unused)
     return NULL;
 }
 
-static int ap_ensure_started(void)
+// Part of the GPU's start, when frame generation is on.
+static int ap_start(void)
 {
-    if (!device) return 0;
-    if (!ap_queue) ap_queue = [device newCommandQueue];
-    if (!ap_ready_ev) ap_ready_ev = [device newSharedEvent];
-    if (!ap_done_ev) ap_done_ev = [device newSharedEvent];
+    ap_queue = [device newCommandQueue];
+    ap_ready_ev = [device newSharedEvent];
+    ap_done_ev = [device newSharedEvent];
     if (!ap_queue || !ap_ready_ev || !ap_done_ev) return 0;
     pthread_mutex_lock(&ap_lock);
     if (!ap_started) {
@@ -4636,9 +4958,11 @@ static NTSTATUS present(void *p)
                 && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                 && !atomic_load_explicit(&fg_snap_cal, memory_order_relaxed)
                 && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                && ap_ensure_started()) {
+                && ap_started) {
                 id<MTLTexture> asrc = OBJ(a->texture);
                 id<MTLRenderPipelineState> apipe = asrc ? make_present_pipeline() : nil;
+                GATE_SCOPE(fg_inside);
+                if (asrc && apipe && !(fg_inside = gate_enter())) { a->ok = 0; return 0; }
                 if (asrc && apipe) {
                     pthread_mutex_lock(&submit_lock);
                     if (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
@@ -4859,7 +5183,14 @@ static NTSTATUS present(void *p)
                                 // Helper textures and buffers made resident after the commit above.
                                 commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 attach_residency(cb_interp);
-                                [cb_interp commit];
+                                if (!commit_tracked(cb_interp, "fg-interp", a->frame)) {
+                                    order_take_back(&queue_order_seq, fg_qseq);
+                                    ap_ready_seq = ready_val - 1;
+                                    ap_done_seq = done_val - 1;
+                                    pthread_mutex_unlock(&submit_lock);
+                                    a->ok = 0;
+                                    return 0;
+                                }
 
                                 // 3-slot color ring rotation: prev <- curr <- spare <- old prev.
                                 id<MTLTexture> old_prev = fg_prev_color;
@@ -4873,6 +5204,8 @@ static NTSTATUS present(void *p)
                                 maintain_residency_on_present(a->frame);
                                 stats_maybe_report_locked();
                                 pthread_mutex_unlock(&submit_lock);
+                                // Handing the job over can wait for the worker's drawable.
+                                gate_scope_end(&fg_inside);
 
                                 struct ap_job job;
                                 job.out_c = shown_c;
@@ -4948,12 +5281,9 @@ static NTSTATUS present(void *p)
         // waits and updates as they are encoded, so a command buffer must
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
+        GATE_SCOPE(inside);
+        if (!(inside = gate_enter())) { a->ok = 0; return 0; }
         pthread_mutex_lock(&submit_lock);
-        if (gpu_dead()) {
-            pthread_mutex_unlock(&submit_lock);
-            a->ok = 0;
-            return 0;
-        }
         id<MTLTexture> present_src = src;
         int fg_seeded_this_frame = 0;
         int fg_paced_real = 0;
@@ -5192,7 +5522,8 @@ static NTSTATUS present(void *p)
                                 // Helper textures and buffers made resident after the commit above.
                                 commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 attach_residency(cb_interp);
-                                [cb_interp commit];
+                                if (!commit_tracked(cb_interp, "fg-interp", a->frame))
+                                    order_take_back(&queue_order_seq, fg_sync_qseq);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and present the already-copied `cur_c` as the paced real frame
@@ -5327,7 +5658,12 @@ static NTSTATUS present(void *p)
             [commands presentDrawable:drawable];
         }
         attach_residency(commands);
-        [commands commit];
+        if (!commit_tracked(commands, "present", a->frame)) {
+            order_take_back(&queue_order_seq, pres_qseq);
+            pthread_mutex_unlock(&submit_lock);
+            a->ok = 0;
+            return 0;
+        }
         maintain_residency_on_present(a->frame);
         stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
@@ -7591,14 +7927,12 @@ static const u64 K_DISPATCH_WRITE_TYPED = 1ull << 37;
 // A fence between encoders already orders every resource. Only consume a
 // run of barriers if the next operation necessarily starts a fresh encoder.
 // In particular a render pass can dispatch clamp/expansion work first.
-static u64 compute_fence_run(const u64 *w, u64 n, int direct_mode, int wrote,
-                             int saw_buffer_barrier, int render_prework)
+static u64 compute_fence_run(const u64 *w, u64 n, int render_prework)
 {
     u64 at = 0;
     while (at < n && (w[at] & 0xffff) == K_BARRIER) {
         u64 len = (w[at] >> 16) & 0xffff;
         if (!len || len > 9 || len > n - at) return 0;
-        if (!(w[at] & K_BARRIER_NO_IND)) saw_buffer_barrier = 1;
         at += len;
     }
     if (at == n) return at;
@@ -7608,12 +7942,7 @@ static u64 compute_fence_run(const u64 *w, u64 n, int direct_mode, int wrote,
     case K_UPLOAD: case K_DOWNLOAD: return len == 14 ? at : 0;
     case K_COPY_TEXTURE: return len == 16 ? at : 0;
     case K_PASS: return !render_prework && len == 53 ? at : 0;
-    case K_INDIRECT:
-        // Exactly the buffer-barrier split in the single dispatch path.
-        // Counted, multi-record and render work may need a clamp first.
-        return (direct_mode == 2 || direct_mode == 3) && wrote && saw_buffer_barrier
-            && len == 17 && w[at + 1] == 2 && w[at + 2] && w[at + 5] == 1
-            && !w[at + 6] ? at : 0;
+    // An indirect command's records are checked first, in this encoder.
     default: return 0;
     }
 }
@@ -7631,18 +7960,14 @@ static u64 clamp_record_bytes(u64 kind)
     return kind >= 4 ? 32 : (kind == 2 || kind == 3) ? 12 : 20;
 }
 
-static int direct_dispatch(const u64 *o, int mode)
-{
-    return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
-}
-
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules but for a mesh
 // record's y and z, which are no counts here): vertex and index counts to
 // 2^24, instances to 2^26 vertex instances, groups to 65,535 a dimension
 // (x up to `widest`) and 2^20 a dispatch, mesh dispatches one-dimensional
 // (x groups, one in y and z), and a budget of 2^27 vertex instances or
-// threads per command buffer past which records run empty. Records past
+// threads per command buffer past which records run empty (a single dispatch
+// without a count takes nothing from it: there is one per command). Records past
 // the count run empty too, and so do draws of fewer vertices than one of
 // their primitives (`primitive_vertices`). The clamped records go to the
 // command buffer's scratch (a budget word first); indirect draws are clamped
@@ -7701,6 +8026,7 @@ static const char *CLAMP_SOURCE =
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
     "        if (tile * 64 >= walked) continue;\n"
+    "        if (r.kind == 2 && !r.counted && r.records == 1) cost = 0;\n"
     // A draw or dispatch costs at most 2^26, a mesh less than 2^23.
     // Even 32 maximum costs fit a uint. Widen before combining SIMD groups.
     "        uint p_sg = simd_prefix_inclusive_sum(cost);\n"
@@ -8255,6 +8581,67 @@ struct clamp_job {
     u64 count_gpu;
     uint32_t out_off, kind, stride, records, counted, widest, vertices, min_vertices;
 };
+
+// Plans the check of the indirect dispatch at `w + at` (the `k`th indirect
+// command) and of every later one up to the next barrier that can order
+// indirect arguments: until then no work may change what they read, so one
+// pass checks them all. Dispatches with a count or several records also see
+// what an earlier dispatch of the batch wrote without a barrier, so behind one
+// that may write buffers they wait for their own turn. Returns the number of jobs, from `jobs_off` on in
+// `scratch`, and puts where each one's checked records go in `clamped_at`. They
+// start out as zeros, so a dispatch whose check did not run does nothing.
+static u64 clamp_dispatches(const u64 *w, u64 words, u64 at, u64 k, u64 *clamped_at, id<MTLBuffer> scratch,
+                            u64 *scratch_used, u64 *jobs_off)
+{
+    u64 n = 0;
+    struct clamp_job *jobs = NULL;
+    for (int write = 0; write < 2; write++) {
+        u64 found = 0;
+        int written = 0;
+        for (u64 i = at, sk = k; i < words;) {
+            u64 h = w[i], len = (h >> 16) & 0xffff, kind = h & 0xffff;
+            const u64 *o = w + i + 1;
+            if (!len || len > words - i) break;
+            if (kind == K_INDIRECT && len == 17 && o[0] == 2) {
+                if (!clamped_at[sk] && o[4] && o[1] && !(written && (o[5] || o[4] > 1))) {
+                    if (write) {
+                        u64 out = *scratch_used, bytes = (o[4] * clamp_record_bytes(2) + 15) & ~15ull;
+                        *scratch_used += bytes;
+                        memset((uint8_t *)scratch.contents + out, 0, bytes);
+                        jobs[found] = (struct clamp_job){
+                            .in_gpu = ((__bridge id<MTLBuffer>)(void *)(uintptr_t)o[1]).gpuAddress + o[2],
+                            .count_gpu = o[5] ? ((__bridge id<MTLBuffer>)(void *)(uintptr_t)o[5]).gpuAddress + o[6] : 0,
+                            .out_off = (uint32_t)out,
+                            .kind = 2,
+                            .stride = (uint32_t)o[3],
+                            .records = (uint32_t)o[4],
+                            .counted = o[5] != 0,
+                            .widest = (uint32_t)o[7],
+                        };
+                        clamped_at[sk] = out;
+                    }
+                    found++;
+                }
+                sk++;
+                written |= dispatch_may_write_buffers(h);
+            } else if (kind == K_DISPATCH && len == 12) {
+                written |= dispatch_may_write_buffers(h);
+            } else if (!((kind == K_BARRIER && (h & K_BARRIER_NO_IND))
+                         || (kind == K_CLEAR_UAV && len == 8 && o[0] >= 1))) {
+                break;
+            }
+            i += len;
+        }
+        if (!write) {
+            if (!found) return 0;
+            n = found;
+            *jobs_off = *scratch_used;
+            jobs = (struct clamp_job *)((uint8_t *)scratch.contents + *jobs_off);
+            *scratch_used += n * sizeof(*jobs);
+        }
+    }
+    return n;
+}
 
 // The vertices one primitive of Metal primitive type `p` takes. A draw of
 // fewer makes nothing, as on D3D12, but Apple GPUs can fault on one with

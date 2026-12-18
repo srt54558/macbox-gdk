@@ -448,12 +448,32 @@ pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
     metal::bridge::promote_current_thread_qos(realtime)
 }
 
-/// Unblocks Metal shared events and ends residency before process exit so
-/// macOS never wedges `AGXDeviceUserClient` teardown (no-op when Metal was
-/// never initialized or on non-Windows targets).
+/// Stops the GPU: no new work, then waits until it has finished all of ours
+/// and releases it (docs/gpu-lifecycle.md). Every way to end the process calls
+/// this first, and it returns only once the GPU is released, also to a second
+/// caller. A GPU that was never set up stays so. No-op on non-Windows targets.
 pub fn shutdown() {
     #[cfg(windows)]
     metal::shutdown();
+}
+
+/// Why the process has to end, from outside the title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndRequest {
+    /// SIGTERM, SIGINT or SIGHUP, by its number.
+    Signal(u32),
+    /// macOS revoked the process's GPU access. The GPU is already stopping.
+    GpuLost,
+}
+
+/// Calls `end`, on a thread of its own, when a signal or a lost GPU asks for
+/// the end of the process; `end` suspends the title if it can, and ends the
+/// process. Without it the GPU is stopped and the process ends at once.
+pub fn on_end_request(end: fn(EndRequest)) {
+    #[cfg(windows)]
+    metal::on_end_request(end);
+    #[cfg(not(windows))]
+    let _ = end;
 }
 
 #[cfg(test)]

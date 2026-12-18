@@ -15,7 +15,8 @@ cat > "$tmp/project/macbox.sh" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$$" > "$MACBOX_TEST_RUN_PIDFILE"
 if [ "${MACBOX_TEST_IGNORE_TERM:-0}" = 1 ]; then
-    exec python3 -c 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'
+    exec python3 -c 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(20)
+open(__import__("os").environ["MACBOX_TEST_RUN_PIDFILE"] + ".done", "w")'
 fi
 exec sleep 30
 EOF
@@ -39,16 +40,17 @@ if kill -0 "$started" 2>/dev/null; then
     kill "$started" 2>/dev/null || true
     exit 1
 fi
-# A hung child that ignores TERM is stopped with KILL, without touching the
-# unrelated process even when pgrep reports it.
+# A launcher that takes long to end after TERM (its title waits for the GPU) is
+# waited for and never killed, without touching the unrelated process.
 export MACBOX_TEST_IGNORE_TERM=1
 sh "$tmp/project/tools/macos/profile-harness.sh" --duration 1 --out "$tmp/profile-hung" > "$tmp/test-hung.log" 2>&1
 started=$(cat "$tmp/started.pid")
-if kill -0 "$started" 2>/dev/null; then
-    echo 'timed profile did not kill a launcher ignoring TERM' >&2
-    kill -KILL "$started" 2>/dev/null || true
+if [ ! -f "$tmp/started.pid.done" ] || kill -0 "$started" 2>/dev/null; then
+    echo 'timed profile did not wait for a launcher that was still ending' >&2
+    kill "$started" 2>/dev/null || true
     exit 1
 fi
+grep -q 'waiting for the title to stop the GPU' "$tmp/test-hung.log"
 if ! kill -0 "$other" 2>/dev/null; then
     echo 'hung-profile cleanup terminated an unrelated process' >&2
     exit 1

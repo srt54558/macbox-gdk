@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 41;
+pub(crate) const ABI: u64 = 42;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -60,10 +60,32 @@ pub(crate) enum Call {
     HostMemory = 29,
     RumbleGamepad = 30,
     GamepadEffect = 31,
+    Lifecycle = 32,
 }
 
-/// Request to drain/unblock Metal queues and end residency before process exit
-/// (`shutdown_gpu`).
+/// The GPU's life cycle (`lifecycle`): `op` 0 reads the state, 1 waits until
+/// a signal or a lost GPU asks for the end of the process, 16 and up are the
+/// tests' (`tools/macos/metal-bridge-submit.sh`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct LifeArgs {
+    pub(crate) op: u64,
+    pub(crate) value: u64,
+    pub(crate) ok: u64,
+    pub(crate) state: u64,
+    pub(crate) closed: u64,
+    pub(crate) inside: u64,
+    pub(crate) inflight: u64,
+    pub(crate) committed: u64,
+    pub(crate) refused: u64,
+    pub(crate) objects: u64,
+    pub(crate) residency_ended: u64,
+    pub(crate) metal4: u64,
+}
+
+/// The stop of the GPU (`shutdown_gpu`). It returns once the GPU has finished
+/// all our work and is released, for every caller; `events_bumped` and
+/// `residency_ended` are only the first caller's.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct ShutdownArgs {
@@ -364,7 +386,9 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
-    /// Test switches (bit 0: the next shard save fails once); zero otherwise.
+    /// Test switches, zero otherwise. Bit 0: the next shard save fails once;
+    /// bit 1: [`LifeArgs`]' test operations are allowed; bits 8-15: that step
+    /// of the start fails.
     pub(crate) test_hooks: u64,
     /// Host architecture/translation flags: bit 0 = native arm64 Unix library,
     /// bit 1 = process running under Rosetta 2 (`sysctl.proc_translated == 1`).
@@ -379,6 +403,9 @@ pub(crate) struct InitArgs {
     pub(crate) archive_write: u64,
     /// Highest `MTLGPUFamilyApple*` supported by the device (`gpu_family`, e.g. 1009 = Apple9).
     pub(crate) gpu_family: u64,
+    /// What the start has to make besides the basics. Bit 0: hardware ray
+    /// tracing's queue and events.
+    pub(crate) features: u64,
 }
 
 #[repr(C)]
@@ -645,6 +672,11 @@ pub(crate) struct Bridge {
 
 static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
 
+/// The bridge, if this process has loaded it.
+pub(crate) fn loaded() -> Option<Bridge> {
+    SHARED.get().copied()
+}
+
 /// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
 /// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
 /// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
@@ -750,6 +782,15 @@ impl Bridge {
     pub(crate) unsafe fn call<T>(&self, call: Call, args: &mut T) -> i32 {
         // SAFETY: the caller passes the entry's struct.
         unsafe { (self.unix_call)(self.handle, call as u32, (args as *mut T).cast()) }
+    }
+
+    /// Operation `op` of [`Call::Lifecycle`]; the state after it.
+    #[cfg(test)]
+    pub(crate) fn life(&self, op: u64, value: u64) -> LifeArgs {
+        let mut a = LifeArgs { op, value, ..Default::default() };
+        // SAFETY: the entry's struct.
+        unsafe { self.call(Call::Lifecycle, &mut a) };
+        a
     }
 
     /// Runs [`Call::Nop`]: the cost of a call.

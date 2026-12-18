@@ -29,7 +29,7 @@ extern "system" fn create_device(
 /// A host GPU failure ends the run like a crash: reported to the crash log,
 /// then the process ends as the console ends a title.
 #[cfg(windows)]
-fn host_gpu_failed(what: &str) -> ! {
+pub(super) fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     gdk_loader::log_crash(&format!("MacBox: host GPU failure: {what}"));
     gdk_gpu::shutdown();

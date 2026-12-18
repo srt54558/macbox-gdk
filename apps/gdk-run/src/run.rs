@@ -309,7 +309,7 @@ pub fn run(
     }
     gdk_loader::report_crashes();
     gdk_loader::on_fatal_exit(gdk_gpu::shutdown);
-    install_console_ctrl_shutdown();
+    gdk_hle::modules::lifecycle::end_on_request();
     gdk_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     gdk_hle::runtime::use_console_timers();
     // Before the title runs: `MACBOX_MUTE=1` silences its audio output.
@@ -349,37 +349,6 @@ pub fn run(
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(code)
-}
-
-#[cfg(windows)]
-fn install_console_ctrl_shutdown() {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetConsoleCtrlHandler(
-            handler: Option<unsafe extern "system" fn(u32) -> i32>,
-            add: i32,
-        ) -> i32;
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
-    }
-    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
-        gdk_gpu::shutdown();
-        // Terminate immediately after clean GPU teardown: returning FALSE (0)
-        // under Wine lets multi-threaded titles keep submitting frames after
-        // residency teardown until `wineserver -k` sends SIGKILL, which can
-        // wedge AGXDeviceUserClient in kernel `?E`.
-        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process
-        // and `gdk_gpu::shutdown()` has already drained and ended Metal residency.
-        unsafe {
-            let _ = TerminateProcess(GetCurrentProcess(), 0);
-        }
-        1
-    }
-    // SAFETY: registers a process-wide console control handler that runs
-    // idempotent GPU teardown and terminates the process cleanly.
-    unsafe {
-        let _ = SetConsoleCtrlHandler(Some(on_ctrl), 1);
-    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

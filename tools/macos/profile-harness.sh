@@ -439,16 +439,17 @@ cleanup() {
     fi
     if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
         kill -TERM "$RUN_PID" 2>/dev/null || true
-        # Give macbox_metal teardown time to drain and end residency cleanly so
-        # AGXDeviceUserClient is not left wedged in ?E by a premature SIGKILL.
-        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-            kill -0 "$RUN_PID" 2>/dev/null || break
+        # No SIGKILL: the title ends once the GPU has finished its work, and
+        # killing it before that can leave the GPU stuck until the Mac
+        # restarts (docs/gpu-lifecycle.md). The next profile waits for this.
+        waited=0
+        while kill -0 "$RUN_PID" 2>/dev/null; do
             sleep 1
+            waited=$((waited + 1))
+            if [ $((waited % 10)) = 0 ]; then
+                echo "profile-harness: waiting for the title to stop the GPU ($waited s)" >&2
+            fi
         done
-        if kill -0 "$RUN_PID" 2>/dev/null; then
-            # A hung launcher must not leak into the next sequential profile.
-            kill -KILL "$RUN_PID" 2>/dev/null || true
-        fi
         wait "$RUN_PID" 2>/dev/null || true
     fi
     # Do not signal a process found by name: it may belong to a different

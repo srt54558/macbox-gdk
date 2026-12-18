@@ -39,6 +39,7 @@ mod mac;
 mod mask_skip;
 mod mem_cache;
 mod mesh;
+mod nests;
 mod paired;
 mod quad_swap;
 mod rayquery;
@@ -724,6 +725,13 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The iterations so far in a nest of loops, by IR block of the nest, as
+    /// the block starts (see [`nests`]).
+    total: HashMap<usize, V>,
+    /// The blocks whose `total` is a phi of their own.
+    total_phis: Vec<usize>,
+    /// The same after a back edge from a latch to a header.
+    total_next: HashMap<(usize, usize), V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// The 16/64-bit round mode (MODE bits 3:2) each block starts with, and
@@ -1428,6 +1436,9 @@ impl<'a> Lower<'a> {
             pages: Default::default(),
             mem_cache: Default::default(),
             counters: HashMap::new(),
+            total: HashMap::new(),
+            total_phis: Vec::new(),
+            total_next: HashMap::new(),
             abort: None,
             round16: round16(p),
             mode16: Some(0),
@@ -2113,6 +2124,7 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        self.count_nests(&order);
         self.cur = self.s.entry;
         self.level = self.s.entry;
         if let Some(why) = self.halves_refused {
@@ -11384,7 +11396,8 @@ impl<'a> Lower<'a> {
             .expect("header")
             .1
             .push((next, c));
-        self.s.m.cmp(c, p, next, limit)
+        let one_loop = self.s.m.cmp(c, p, next, limit);
+        self.count_in_nest(to, p, one_loop)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -12024,6 +12037,7 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        self.fill_nests();
         self.fill_miss_phis();
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];

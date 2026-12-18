@@ -143,6 +143,47 @@ done
     #expect(summary.exitCode == 0)
 }
 
+/// What `run.sh` does: it waits for the title and then exits with 143.
+private let exits143OnTerm = """
+#!/bin/sh
+trap 'exit 143' TERM
+: > "$0.ready"
+i=0
+while [ "$i" -lt 100 ]; do
+  sleep 0.05
+  i=$((i + 1))
+done
+"""
+
+@Test(arguments: [true, false]) func exitBySIGTERMIsAFailureOnlyWithoutStop(stopped: Bool) async throws {
+    let directory = try tempDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let script = try writeScript(exits143OnTerm, named: "term.sh", in: directory)
+
+    let runner = SessionRunner(logsDirectory: directory.appendingPathComponent("logs", isDirectory: true))
+    let recorder = StateRecorder()
+    runner.onStateChange = { state in recorder.append(state) }
+    try runner.start(invocation(for: script, workingDirectory: directory))
+    let group = try #require(runner.processGroup)
+    let ready = script.path + ".ready"
+    let deadline = Date().addingTimeInterval(2)
+    while !FileManager.default.fileExists(atPath: ready), Date() < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    if stopped { runner.stop() } else { #expect(kill(-group, SIGTERM) == 0) }
+
+    switch await waitForTerminal(recorder) {
+    case .finished(let summary):
+        #expect(stopped)
+        #expect(summary.exitCode == 143)
+    case .failed(let exitCode, _, _):
+        #expect(!stopped)
+        #expect(exitCode == 143)
+    case let other:
+        Issue.record("expected an end, got \(String(describing: other))")
+    }
+}
+
 @Test func stopWatchesWholeGroupAndWarnsWhileLeaderStillRuns() async throws {
     let directory = try tempDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

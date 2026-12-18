@@ -81,7 +81,6 @@ static __strong id mtl4_at_r[4];
 static id<MTLBuffer> mtl4_mesh_war_buf;
 
 static int mtl4_cmd_inited;
-static int mtl4_cmd_failed;
 
 #if MACBOX_HAVE_MTL4FX
 static __strong id mfx4_compiler;
@@ -115,6 +114,15 @@ static int mfx4_ensure_compiler(void) API_AVAILABLE(macos(26.0))
     return 1;
 }
 #endif
+// A scaler waits for its own previous run. If the command buffer with that run
+// is never sent, the next one waits until the GPU's timeout, so make new ones.
+static void mfx4_forget(void)
+{
+#if MACBOX_HAVE_MTL4FX
+    mfx4_temporal = nil;
+    mfx4_spatial = nil;
+#endif
+}
 
 static void mtl4_check_gpu_revoked(NSError *e) API_AVAILABLE(macos(26.0))
 {
@@ -122,15 +130,10 @@ static void mtl4_check_gpu_revoked(NSError *e) API_AVAILABLE(macos(26.0))
     if ([e.domain isEqualToString:MTL4CommandQueueErrorDomain]
         && e.code == MTL4CommandQueueErrorAccessRevoked
         && atomic_exchange(&gpu_revoked, 1) == 0) {
-        atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
         fprintf(stderr, "macbox_metal: macOS revoked this process's GPU access after repeated Metal 4 GPU errors; "
-                "stopping submissions, unblocking events, and ending residency\n");
+                "stopping the GPU\n");
         fflush(stderr);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @autoreleasepool {
-                teardown_gpu_state("Metal 4 GPU access revoked", 0, NULL, NULL, NULL);
-            }
-        });
+        stop_gpu_async("Metal 4 GPU access revoked");
         return;
     }
     gpu_error(e);
@@ -181,20 +184,42 @@ static id<MTLRenderPipelineState> mtl4_mesh_indirect_war_pso(void)
     return pso;
 }
 
-static int mtl4_cmd_ensure_init(void)
+// Lets go of what a Metal 4 set-up that failed had made.
+static void mtl4_cmd_release(void)
 {
-    if (mtl4_cmd_inited) return 1;
-    if (mtl4_cmd_failed || !device) return 0;
+    if (mtl4_mesh_war_buf) unmake_resident(mtl4_mesh_war_buf);
+    mtl4_mesh_war_buf = nil;
+    for (int q = 0; q < 2; q++) {
+        for (int i = 0; i < MTL4_CMD_RING; i++) {
+            mtl4_alloc[q][i] = nil;
+            mtl4_cb[q][i] = nil;
+            mtl4_slot_sem[q][i] = nil;
+        }
+        mtl4_fence[q] = nil;
+        mtl4_at_c[q] = nil;
+        mtl4_q[q] = nil;
+    }
+    for (int i = 0; i < 4; i++) mtl4_at_r[i] = nil;
+    mtl4_rfence = nil;
+    mtl4_cmd_inited = 0;
+}
+
+static u64 mtl4_cmd_objects(void)
+{
+    return (u64)((mtl4_q[0] != nil) + (mtl4_q[1] != nil) + (mtl4_alloc[0][0] != nil) + (mtl4_cb[0][0] != nil)
+        + (mtl4_fence[0] != nil) + (mtl4_rfence != nil) + (mtl4_mesh_war_buf != nil) + (mtl4_at_c[0] != nil));
+}
+
+// Part of the GPU's start, with `MACBOX_METAL4_CMD=1`. If it fails, Metal 3
+// does the work. `fail`: fail once everything is made (tests).
+static int mtl4_cmd_start(int fail)
+{
+    if (!mtl4_cmd_enabled()) return 0;
     if (@available(macOS 26.0, *)) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            if (![device supportsFamily:(MTLGPUFamily)5002]
-                || ![device respondsToSelector:@selector(newMTL4CommandQueue)]) {
-                mtl4_cmd_failed = 1;
-                return;
-            }
-            int nq = async_compute_on ? 2 : 1;
-            int ok = 1;
+        int ok = [device supportsFamily:(MTLGPUFamily)5002]
+            && [device respondsToSelector:@selector(newMTL4CommandQueue)];
+        int nq = async_compute_on ? 2 : 1;
+        if (ok) {
             for (int q = 0; q < nq; q++) {
                 NSError *err = nil;
                 MTL4CommandQueueDescriptor *qd = [MTL4CommandQueueDescriptor new];
@@ -247,25 +272,23 @@ static int mtl4_cmd_ensure_init(void)
                     ok = 0;
                 }
             }
-            if (ok) {
-                mtl4_cmd_inited = 1;
-                int sm = mtl4_sync_mode();
-                fprintf(stderr, "macbox_metal: Metal 4 native command encoding active (queues=%d, ring=%d, sync=%s)\n",
-                        nq, MTL4_CMD_RING, sm == 0 ? "queue" : (sm == 2 ? "both" : "fence"));
-            } else {
-                mtl4_cmd_failed = 1;
-                fprintf(stderr, "macbox_metal: Metal 4 native command encoding init failed; falling back to Metal 3\n");
-            }
-        });
-    } else {
-        mtl4_cmd_failed = 1;
+        }
+        if (ok && !fail) {
+            mtl4_cmd_inited = 1;
+            int sm = mtl4_sync_mode();
+            fprintf(stderr, "macbox_metal: Metal 4 native command encoding active (queues=%d, ring=%d, sync=%s)\n",
+                    nq, MTL4_CMD_RING, sm == 0 ? "queue" : (sm == 2 ? "both" : "fence"));
+            return 1;
+        }
     }
-    return mtl4_cmd_inited;
+    mtl4_cmd_release();
+    fprintf(stderr, "macbox_metal: Metal 4 is not available or its set-up failed; using Metal 3\n");
+    return 0;
 }
 
 static int mtl4_cmd_active(void)
 {
-    return mtl4_cmd_enabled() && mtl4_cmd_ensure_init();
+    return mtl4_cmd_inited;
 }
 
 static void mtl4_cmd_teardown(void)
@@ -319,7 +342,7 @@ static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where, int qid)
 {
     if (!sem) return 1;
     u64 deadline = now_ns() + (u64)mtl4_wait_secs() * 1000000000ull;
-    while (!gpu_dead()) {
+    while (!atomic_load(&commits_sealed)) {
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0) {
             return 1;
         }
@@ -639,15 +662,6 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         int locked = 1;
-        if (gpu_dead()) {
-            u64 dser = ++last_serial;
-            last_direct_serial = dser;
-            mark_serial_done(dser);
-            pthread_mutex_unlock(&submit_lock);
-            a->serial = dser;
-            a->ok = 1;
-            return 0;
-        }
         int err_info = error_info_level();
         int use_compute = async_compute_on && mtl4_q[1] && compute_event && compute_order_event && ((a->flags & 1) != 0);
         int qid = use_compute ? 1 : 0;
@@ -680,11 +694,6 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
             const char *v = getenv("MACBOX_METAL_MERGE_PASSES");
             merge_passes = (!v || strcmp(v, "0") != 0);
         }
-        static int direct_ind_c = -1;
-        if (direct_ind_c < 0) {
-            const char *v = getenv("MACBOX_METAL_DIRECT_INDIRECT_COMPUTE");
-            direct_ind_c = (v && v[0]) ? atoi(v) : 3;
-        }
         static id<MTLDepthStencilState> default_depth4 = nil;
         if (!default_depth4) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -703,6 +712,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
 
         u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
         int sub_cb_committed = 0;
+        int mfx_unsent = 0; // a MetalFX scaler is in `cb4`, see `mfx4_forget`
         // What this submission took and nothing signals yet
         // (`abandon_submission`).
         u64 open_serial = 0, open_qseq = 0;
@@ -747,7 +757,6 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         MTLStages ce4_stages_dirty = 0;
         MTLStages ce4_bar_pend_s = 0;
         int compute_dirty = 0, typed_read_inval_pending = 0, buf_wrote_since_tex_bar = 0;
-        int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
         int render_dirty = 0, rect_expanded_next = 0, in_shadow_sync = 0, depth_scratch_dirty = 0;
         int r4_bound_mesh = 0, r4_bound_obj = 0, r4_mesh_drew = 0;
         uint32_t r4_mesh_tog = 0;
@@ -1028,7 +1037,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 [ce4 endEncoding]; \
                 ce4 = nil; \
                 ce4_stages_dirty = 0; compute_dirty = 0; \
-                buf_wrote_since_tex_bar = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; \
+                buf_wrote_since_tex_bar = 0; \
                 depth_scratch_dirty = 0; M4_BLIT_RESET(); M4_RESET_C(); \
             } \
         } while (0)
@@ -1112,37 +1121,37 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     if (queue_order_event && queue_order_seq > mtl4_last_qseq) { \
                         id<MTLEvent> _wev = (queue_order_fast && !atomic_load_explicit(&order_fault_seen, memory_order_acquire)) \
                             ? queue_order_fast : (id<MTLEvent>)queue_order_event; \
-                        [q4 waitForEvent:_wev value:queue_order_seq]; \
+                        m4_wait_for(&m4c, _wev, queue_order_seq); \
                     } \
                     if (rt_event) { \
                         u64 _rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire); \
                         u64 _rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed); \
                         if (_rt_cur > _rt_waited) { \
-                            [q4 waitForEvent:rt_event value:_rt_cur]; \
+                            m4_wait_for(&m4c, rt_event, _rt_cur); \
                             atomic_store_explicit(&rt_event_waited, _rt_cur, memory_order_release); \
                         } \
                     } \
                 } else { \
                     if (compute_order_event && compute_order_seq > mtl4_last_cseq) { \
-                        [q4 waitForEvent:compute_order_event value:compute_order_seq]; \
+                        m4_wait_for(&m4c, compute_order_event, compute_order_seq); \
                     } \
                     u64 _c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed); \
                     if (compute_event && _c_ser > 0 && compute_event.signaledValue < _c_ser) { \
-                        [q4 waitForEvent:compute_event value:_c_ser]; \
+                        m4_wait_for(&m4c, compute_event, _c_ser); \
                     } \
                     if (last_upload_serial > completed_serial()) { \
-                        [q4 waitForEvent:event value:last_upload_serial]; \
+                        m4_wait_for(&m4c, event, last_upload_serial); \
                     } \
                     if (rt_tlas_event) { \
                         u64 _tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire); \
                         if (_tv > 0 && rt_tlas_event.signaledValue < _tv) { \
-                            [q4 waitForEvent:rt_tlas_event value:_tv]; \
+                            m4_wait_for(&m4c, rt_tlas_event, _tv); \
                         } \
                     } \
                     if (rt_event) { \
                         u64 _rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire); \
                         if (_rt_cur > 0 && rt_event.signaledValue < _rt_cur) { \
-                            [q4 waitForEvent:rt_event value:_rt_cur]; \
+                            m4_wait_for(&m4c, rt_event, _rt_cur); \
                         } \
                     } \
                 } \
@@ -1163,6 +1172,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 } \
                 mtl4_attach_residency(cb4); \
                 [cb4 endCommandBuffer]; \
+                struct m4_commit m4c = {0}; \
                 M4_WAIT_DEPS(); \
                 id<MTL4CommandBuffer> _sub_cb = cb4; \
                 dispatch_semaphore_t _sub_sem = slot_sem; \
@@ -1171,8 +1181,16 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 cb_retain = nil; \
                 id<MTLSharedEvent> _sub_ev = use_compute ? compute_order_event : queue_order_event; \
                 u64 _sub_qseq = _sub_ev ? (use_compute ? ++compute_order_seq : ++queue_order_seq) : 0; \
-                MTL4CommitOptions *_sub_opts = [MTL4CommitOptions new]; \
-                [_sub_opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
+                if (_sub_qseq > 0) { \
+                    if (!use_compute) m4_then_signal(&m4c, queue_order_fast, _sub_qseq); \
+                    m4_then_signal(&m4c, _sub_ev, _sub_qseq); \
+                    if (wait_self_event) { \
+                        m4c.after.ev = (!use_compute && queue_order_fast && !atomic_load_explicit(&order_fault_seen, memory_order_acquire)) \
+                            ? queue_order_fast : (id<MTLEvent>)_sub_ev; \
+                        m4c.after.value = _sub_qseq; \
+                    } \
+                } \
+                int _sub_sent = commit_tracked4(q4, _sub_cb, &m4c, use_compute ? "submit4-cut:compute" : "submit4-cut", last_serial + 1, ^(id<MTL4CommitFeedback> fb) { \
                     (void)scratch; (void)tlab; (void)rect_scratch; (void)depth_scratch; \
                     (void)detile_keep; (void)_sub_retain; \
                     if (_sub_ovf) [_sub_ovf endResidency]; \
@@ -1196,22 +1214,20 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     } \
                     if (_dr_wsem) dispatch_semaphore_signal(_dr_wsem); \
                     dispatch_semaphore_signal(_sub_sem); \
-                }]; \
-                [q4 commit:&_sub_cb count:1 options:_sub_opts]; \
-                if (_sub_qseq > 0) { \
-                    if (!use_compute && queue_order_fast) [q4 signalEvent:queue_order_fast value:_sub_qseq]; \
-                    [q4 signalEvent:_sub_ev value:_sub_qseq]; \
+                }); \
+                if (!_sub_sent) { \
+                    order_take_back(use_compute ? &compute_order_seq : &queue_order_seq, _sub_qseq); \
+                    if (_sub_ovf) [_sub_ovf endResidency]; \
+                    dispatch_semaphore_signal(_sub_sem); \
+                    _dr_wsem = nil; \
+                } else if (_sub_qseq > 0) { \
                     if (use_compute) mtl4_last_cseq = _sub_qseq; else mtl4_last_qseq = _sub_qseq; \
-                    if (wait_self_event) { \
-                        id<MTLEvent> _sev = (!use_compute && queue_order_fast && !atomic_load_explicit(&order_fault_seen, memory_order_acquire)) \
-                            ? queue_order_fast : (id<MTLEvent>)_sub_ev; \
-                        [q4 waitForEvent:_sev value:_sub_qseq]; \
-                    } \
                 } \
                 if (_dr_wsem) (void)mtl4_wait_sem(_dr_wsem, "drain_wait", qid); \
                 detile_overflow = nil; \
                 detile_overflow_requested = 0; \
                 sub_cb_committed = 1; \
+                mfx_unsent = 0; \
                 st_extra_cbs++; \
                 slot_held = 0; \
                 slot = (int)(mtl4_ring_idx[qid]++ % MTL4_CMD_RING); \
@@ -1290,103 +1306,17 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     M4_PREP_DISPATCH;
-                    if (direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1]) {
-                        if (compute_wrote_since_enc
-                            && ((direct_ind_c == 2 && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8])))
-                                || (direct_ind_c == 3 && ind_c_saw_barrier))) {
-                            M4_END_CE4;
-                            M4_PREP_DISPATCH;
-                        } else if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
-                            M4_CE_SYNC(MTLStageDispatch, M4_CE_ALL3);
-                            st_bc_imp++;
-                            compute_dirty = 0; typed_read_inval_pending = 0; buf_wrote_since_tex_bar = 0;
-                        }
-                        M4_FLUSH_TYPED_READ_INVAL(header);
-                        st_icu1++;
-                        if (cur_cpipe != o[8]) {
-                            [ce4 setComputePipelineState:OBJ(o[8])];
-                            cur_cpipe = o[8];
-                            if (__builtin_expect(err_info > 0, 0))
-                                [ce4 insertDebugSignpost:cpipe_debug_label(o[8], "ind1")];
-                        }
-                        if (o[9] && cur_ch0 != o[9]) { [at_c setAddress:((id<MTLBuffer>)OBJ(o[9])).gpuAddress atIndex:0]; cur_ch0 = o[9]; }
-                        if (o[10] && cur_ch1 != o[10]) { [at_c setAddress:((id<MTLBuffer>)OBJ(o[10])).gpuAddress atIndex:1]; cur_ch1 = o[10]; }
-                        if (o[12]) {
-                            MTLGPUAddress a2 = M4_TLAB((const void *)(uintptr_t)o[11], o[12]);
-                            [at_c setAddress:a2 atIndex:2];
-                        }
-                        __unsafe_unretained id<MTLBuffer> indb = OBJ(o[1]);
-                        [ce4 dispatchThreadgroupsWithIndirectBuffer:(indb.gpuAddress + o[2])
-                                              threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
-                        st_icc += 1;
-                        ce4_stages_dirty |= MTLStageDispatch;
-                        if (header & K_DISPATCH_HAS_WRITE_MASK) {
-                            int wmask = ((header & K_DISPATCH_WRITE_BUF) ? 1 : 0)
-                                      | ((header & K_DISPATCH_WRITE_TEX) ? 2 : 0)
-                                      | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
-                            compute_dirty |= wmask;
-                            if (wmask & 1) buf_wrote_since_tex_bar = 1;
-                            if (wmask) compute_wrote_since_enc = 1;
-                        } else {
-                            compute_dirty = 7; buf_wrote_since_tex_bar = 1; compute_wrote_since_enc = 1;
-                        }
-                        break;
-                    }
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        u64 n_jobs = 0;
-                        for (u64 si = at, sk = k; si < a->words;) {
-                            u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
-                            if (sl == 0) break;
-                            if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
-                                sk++;
-                                if (dispatch_may_write_buffers(sh)) break;
-                            } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
-                                       || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
-                                       || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
-                            } else break;
-                            si += sl;
-                        }
+                        u64 jobs_off = 0;
+                        u64 n_jobs = clamp_dispatches(w, a->words, at, k, clamped_at, scratch, &scratch_used, &jobs_off);
                         if (n_jobs > 0) {
-                            u64 jobs_off = scratch_used;
-                            scratch_used += n_jobs * sizeof(struct clamp_job);
-                            struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
-                            u64 ji = 0;
-                            for (u64 si = at, sk = k; si < a->words && ji < n_jobs;) {
-                                u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
-                                if (sl == 0) break;
-                                if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                    const u64 *co = w + si + 1;
-                                    if (!clamped_at[sk] && co[4] && co[1]) {
-                                        u64 out_off = scratch_used;
-                                        scratch_used += (co[4] * clamp_record_bytes(2) + 15) & ~15ull;
-                                        __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);
-                                        __unsafe_unretained id<MTLBuffer> cntb = co[5] ? OBJ(co[5]) : nil;
-                                        jobs[ji++] = (struct clamp_job){
-                                            .in_gpu = inb.gpuAddress + co[2],
-                                            .count_gpu = cntb ? (cntb.gpuAddress + co[6]) : 0,
-                                            .out_off = (uint32_t)out_off, .kind = 2,
-                                            .stride = (uint32_t)co[3], .records = (uint32_t)co[4],
-                                            .counted = co[5] != 0, .widest = (uint32_t)co[7],
-                                            .vertices = 0, .min_vertices = 0,
-                                        };
-                                        clamped_at[sk] = out_off;
-                                    }
-                                    sk++;
-                                    if (dispatch_may_write_buffers(sh)) break;
-                                } else if ((skind == K_DISPATCH && sl == 12 && !dispatch_may_write_buffers(sh))
-                                           || (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0)
-                                           || (skind == K_CLEAR_UAV && sl == 8 && w[si + 1] >= 1)) {
-                                } else break;
-                                si += sl;
-                            }
                             if (compute_dirty & 5) {
                                 M4_CE_SYNC(MTLStageDispatch, M4_CE_ALL3);
                                 compute_dirty = 0; typed_read_inval_pending = 0; buf_wrote_since_tex_bar = 0;
                             }
-                            dispatch_clamp_batch4(ce4, at_c, scratch, jobs_off, ji);
+                            dispatch_clamp_batch4(ce4, at_c, scratch, jobs_off, n_jobs);
                             st_icb++;
                             // End and reopen ce4 so indirect dispatch fetches wait on clamped args.
                             M4_END_CE4;
@@ -1428,9 +1358,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                   | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                         compute_dirty |= wmask;
                         if (wmask & 1) buf_wrote_since_tex_bar = 1;
-                        if (wmask) compute_wrote_since_enc = 1;
                     } else {
-                        compute_dirty = 7; buf_wrote_since_tex_bar = 1; compute_wrote_since_enc = 1;
+                        compute_dirty = 7; buf_wrote_since_tex_bar = 1;
                     }
                     break;
                 }
@@ -1535,9 +1464,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                               | ((header & K_DISPATCH_WRITE_TYPED) ? 5 : 0);
                     compute_dirty |= wmask;
                     if (wmask & 1) buf_wrote_since_tex_bar = 1;
-                    if (wmask) compute_wrote_since_enc = 1;
                 } else {
-                    compute_dirty = 7; buf_wrote_since_tex_bar = 1; compute_wrote_since_enc = 1;
+                    compute_dirty = 7; buf_wrote_since_tex_bar = 1;
                 }
                 break;
             }
@@ -1589,7 +1517,6 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                         }
                         if (need & MTLStageDispatch) ce4_stages_dirty &= ~MTLStageDispatch;
                     }
-                    if ((header & K_BARRIER_NO_IND) == 0) ind_c_saw_barrier = 1;
                 }
                 if (r4 && render_dirty && (header & K_BARRIER_NO_RENDER) == 0) {
                     if (header & K_BARRIER_RENDER_FRAG_ONLY) {
@@ -1695,6 +1622,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
                                         .min_vertices = c[0] <= 1 ? primitive_vertices(c[8]) : 0,
                                     };
+                                    memset((uint8_t *)scratch.contents + out_off, 0, c[4] * clamp_record_bytes(c[0]));
                                     clamped_at[k] = out_off;
                                 }
                                 k++;
@@ -2605,7 +2533,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     [ce4 dispatchThreadgroups:MTLSizeMake((count + 63ull) / 64ull, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 }
                 ce4_stages_dirty |= MTLStageDispatch;
-                compute_dirty |= 3; compute_wrote_since_enc = 1; in_shadow_sync = 1;
+                compute_dirty |= 3; in_shadow_sync = 1;
                 break;
             }
             case K_DRAIN: {
@@ -2903,7 +2831,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                             ts4.fence = (use_fence && ((qid == 0 && rfence_armed) || fence_armed))
                                 ? ((qid == 0 && rfence_armed) ? mtl4_rfence : qfence4) : nil;
                             [ts4 encodeToCommandBuffer:cb4];
-                            cb_encoded = 1;
+                            cb_encoded = 1; mfx_unsent = 1;
                             mfx_post_bar = 1;
                             last_was_render = 0; render_bar_pending = 1; nonrender_pending = 1;
                             ts4.colorTexture = nil; ts4.depthTexture = nil; ts4.motionTexture = nil;
@@ -2981,7 +2909,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                             ss4.fence = (use_fence && ((qid == 0 && rfence_armed) || fence_armed))
                                 ? ((qid == 0 && rfence_armed) ? mtl4_rfence : qfence4) : nil;
                             [ss4 encodeToCommandBuffer:cb4];
-                            cb_encoded = 1;
+                            cb_encoded = 1; mfx_unsent = 1;
                             mfx_post_bar = 1;
                             last_was_render = 0; render_bar_pending = 1; nonrender_pending = 1;
                             ss4.colorTexture = nil; ss4.outputTexture = nil;
@@ -3137,7 +3065,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                     }
                                 }];
                                 attach_residency(mfx_cb);
-                                [mfx_cb commit];
+                                if (!commit_tracked(mfx_cb, "metalfx", last_serial + 1))
+                                    order_take_back(&queue_order_seq, mfx_fg_qseq);
                                 stream_waited = 0;
                                 sub_cb_committed = 1;
                                 st_extra_cbs++;
@@ -3194,7 +3123,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     [ce4 dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     M4_CE_SYNC(MTLStageDispatch, M4_CE_ALL3);
                     ce4_stages_dirty |= MTLStageDispatch;
-                    compute_dirty |= 1; compute_wrote_since_enc = 1; buf_wrote_since_tex_bar = 1;
+                    compute_dirty |= 1; buf_wrote_since_tex_bar = 1;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
@@ -3210,7 +3139,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                         threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     M4_CE_SYNC(MTLStageDispatch, M4_CE_ALL3);
                     ce4_stages_dirty |= MTLStageDispatch;
-                    compute_dirty |= 2; compute_wrote_since_enc = 1;
+                    compute_dirty |= 2;
                 } else if (mode >= 13 && mode <= 18) {
                     if (!ca.w) break;
                     if (mode >= 16 && !ca.slices) ca.slices = 1;
@@ -3227,7 +3156,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     M4_CE_SYNC(MTLStageDispatch, M4_CE_ALL3);
                     ce4_stages_dirty |= MTLStageDispatch;
-                    compute_dirty |= 2; compute_wrote_since_enc = 1;
+                    compute_dirty |= 2;
                 }
                 break;
             }
@@ -3419,6 +3348,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 slot_held = 0;
             }
             if (detile_overflow_requested) [detile_overflow endResidency];
+            if (mfx_unsent) mfx4_forget();
             if (!sub_cb_committed) {
                 mtl4_fence_armed[qid] = saved_fence_armed;
                 if (qid == 0) mtl4_rfence_armed = saved_rfence_armed;
@@ -3491,49 +3421,39 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         if (rect_slot >= 0) rect4_serial[qid][rect_slot] = serial;
         if (depth_slot >= 0) depth4_serial[qid][depth_slot] = serial;
 
-        if (gpu_dead()) {
-            if (detile_overflow_requested) [detile_overflow endResidency];
-            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
-            mark_serial_done(serial);
-            if (slot_held) { dispatch_semaphore_signal(slot_sem); slot_held = 0; }
-            if (locked) { locked = 0; pthread_mutex_unlock(&submit_lock); }
-            a->serial = serial;
-            a->ok = 1;
-            return 0;
-        }
-
+        struct m4_commit m4c = {0};
         if (!stream_waited) {
             if (!use_compute) {
                 if (queue_order_event && queue_order_seq > mtl4_last_qseq) {
                     id<MTLEvent> _wev = (queue_order_fast && !atomic_load_explicit(&order_fault_seen, memory_order_acquire))
                         ? queue_order_fast : (id<MTLEvent>)queue_order_event;
-                    [q4 waitForEvent:_wev value:queue_order_seq];
+                    m4_wait_for(&m4c, _wev, queue_order_seq);
                 }
                 if (rt_event) {
                     u64 rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire);
                     u64 rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
                     if (rt_cur > rt_waited) {
-                        [q4 waitForEvent:rt_event value:rt_cur];
+                        m4_wait_for(&m4c, rt_event, rt_cur);
                         atomic_store_explicit(&rt_event_waited, rt_cur, memory_order_release);
                     }
                 }
             } else {
                 if (compute_order_event && compute_order_seq > mtl4_last_cseq)
-                    [q4 waitForEvent:compute_order_event value:compute_order_seq];
+                    m4_wait_for(&m4c, compute_order_event, compute_order_seq);
                 u64 c_ser = atomic_load_explicit(&last_compute_serial, memory_order_relaxed);
                 if (compute_event && c_ser > 0 && compute_event.signaledValue < c_ser)
-                    [q4 waitForEvent:compute_event value:c_ser];
+                    m4_wait_for(&m4c, compute_event, c_ser);
                 if (last_upload_serial > completed_serial())
-                    [q4 waitForEvent:event value:last_upload_serial];
+                    m4_wait_for(&m4c, event, last_upload_serial);
                 if (rt_tlas_event) {
                     u64 tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
                     if (tv > 0 && rt_tlas_event.signaledValue < tv)
-                        [q4 waitForEvent:rt_tlas_event value:tv];
+                        m4_wait_for(&m4c, rt_tlas_event, tv);
                 }
                 if (rt_event) {
                     u64 rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire);
                     if (rt_cur > 0 && rt_event.signaledValue < rt_cur)
-                        [q4 waitForEvent:rt_event value:rt_cur];
+                        m4_wait_for(&m4c, rt_event, rt_cur);
                 }
             }
             stream_waited = 1;
@@ -3547,8 +3467,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         double committed = CACurrentMediaTime();
         last_commit_at = committed;
 
-        MTL4CommitOptions *opts4 = [MTL4CommitOptions new];
-        [opts4 addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
+        void (^finished)(id<MTL4CommitFeedback>) = ^(id<MTL4CommitFeedback> fb) {
             (void)scratch; (void)tlab; (void)rect_scratch; (void)depth_scratch;
             (void)detile_keep; (void)cb_retain;
             if (ovf_final) [ovf_final endResidency];
@@ -3575,7 +3494,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
             }
             mark_serial_done(serial);
             dispatch_semaphore_signal(slot_sem);
-        }];
+        };
 
         mtl4_fence_armed[qid] = fence_armed;
         if (qid == 0) mtl4_rfence_armed = rfence_armed;
@@ -3588,11 +3507,23 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         // reuse the order value if commit itself raises.
         open_serial = 0;
         open_qseq = 0;
-        [q4 commit:&cb4 count:1 options:opts4];
-        [q4 signalEvent:sig_ev value:serial];
+        m4_then_signal(&m4c, sig_ev, serial);
         if (qseq > 0) {
-            if (!use_compute && queue_order_fast) [q4 signalEvent:queue_order_fast value:qseq];
-            [q4 signalEvent:ord_ev value:qseq];
+            if (!use_compute) m4_then_signal(&m4c, queue_order_fast, qseq);
+            m4_then_signal(&m4c, ord_ev, qseq);
+        }
+        if (!commit_tracked4(q4, cb4, &m4c, use_compute ? "submit4:compute" : "submit4", serial, finished)) {
+            // No feedback comes. The stop marks the serial done.
+            order_take_back(use_compute ? &compute_order_seq : &queue_order_seq, qseq);
+            if (detile_overflow_requested) [detile_overflow endResidency];
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
+            dispatch_semaphore_signal(slot_sem);
+            slot_held = 0;
+            if (locked) { locked = 0; pthread_mutex_unlock(&submit_lock); }
+            a->serial = SUBMIT_REFUSED;
+            return 0;
+        }
+        if (qseq > 0) {
             if (use_compute) mtl4_last_cseq = qseq; else mtl4_last_qseq = qseq;
         }
         slot_held = 0;
@@ -3651,6 +3582,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
+            if (mfx_unsent) mfx4_forget();
             if (clamped_at) { free(clamped_at); clamped_at = NULL; }
             if (rect_offs) { free(rect_offs); rect_offs = NULL; }
             for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
@@ -3668,6 +3600,9 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
 }
 #else
 static int mtl4_cmd_active(void) { return 0; }
+static int mtl4_cmd_start(int fail) { (void)fail; return 0; }
+static void mtl4_cmd_release(void) {}
+static u64 mtl4_cmd_objects(void) { return 0; }
 static void mtl4_cmd_teardown(void) {}
 static NTSTATUS submit_mtl4(struct submit_args *a) { (void)a; return 0; }
 #endif

@@ -100,6 +100,9 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    // Before any thread ends: one that ends inside the GPU backend would hold
+    // up the GPU's stop, and may hold a lock the stop wants.
+    crate::crash::run_fatal_exit_hook();
     EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before

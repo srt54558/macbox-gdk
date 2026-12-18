@@ -807,6 +807,11 @@ extern "system" fn window_proc(
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
+    end_title_with(why, 0, then);
+}
+
+/// [`end_title`], with the process's exit code.
+fn end_title_with(why: &'static str, code: u32, then: Box<dyn FnOnce() + Send>) {
     static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
@@ -827,7 +832,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         if let Some(then) = then.take() {
             then();
         }
-        end();
+        end(code);
     };
     let late = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
@@ -887,10 +892,11 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     }
 }
 
-/// In a relaunched `macbox`: waits (30 s at most) for the process it
-/// replaces to be gone, so the two never share the title's files.
+/// In a relaunched `macbox`: waits for the process it replaces to be gone, so
+/// the two never share the title's files or the GPU. No limit: that process
+/// ends only once the GPU has finished its work.
 pub fn wait_for_previous() {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let Some(handle) = std::env::var(RELAUNCHED_FROM)
         .ok()
@@ -903,18 +909,50 @@ pub fn wait_for_previous() {
     let handle = handle as HANDLE;
     // SAFETY: the inherited process handle the previous process gave us.
     unsafe {
-        WaitForSingleObject(handle, 30_000);
+        while WaitForSingleObject(handle, 30_000) == WAIT_TIMEOUT {
+            eprintln!("macbox: waiting for the previous process to end");
+        }
         CloseHandle(handle);
     }
 }
 
-fn end() {
+/// Ends the title as a quit does when a signal (SIGTERM, SIGINT, SIGHUP) or
+/// the console asks for it, and like a host GPU failure when macOS takes the
+/// GPU away. Called once, before the title runs.
+#[cfg(windows)]
+pub fn end_on_request() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    gdk_gpu::on_end_request(|request| match request {
+        gdk_gpu::EndRequest::Signal(signal) => {
+            tracing::info!(signal, "signal");
+            end_title_with("signal", 128 + signal, Box::new(|| {}));
+        }
+        gdk_gpu::EndRequest::GpuLost => {
+            super::d3d12x::host_gpu_failed("macOS revoked this process's GPU access")
+        }
+    });
+    unsafe extern "system" fn on_ctrl(_: u32) -> i32 {
+        end_title_with("console control", 130, Box::new(|| {}));
+        // The system ends the process once this returns, so never return:
+        // `end_title` does it after the GPU has stopped.
+        loop {
+            std::thread::park();
+        }
+    }
+    // SAFETY: registers a handler that lives as long as the process.
+    if unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) } == 0 {
+        tracing::warn!("no console control handler");
+    }
+}
+
+/// Saves what the next run needs, stops the GPU and ends the process.
+fn end(code: u32) {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     gdk_gpu::pipeline::save_pipeline_cache();
     gdk_gpu::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
 }
 
 pub(crate) fn module() -> HleModule {

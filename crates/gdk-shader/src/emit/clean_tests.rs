@@ -72,7 +72,20 @@ fn the_clean_up_option_reaches_the_translation() {
         // Every program already gets the passes: off cannot be told apart.
         return;
     }
-    let native = colour();
+    with_translation(&colour(), |emit| {
+        let plain = emit(Options::default());
+        assert_eq!(emit(Options { shader_clean: 0, ..Default::default() }).dxil, plain.dxil);
+        let report = checked(emit, 4000);
+        assert!(
+            report.after.1 <= report.before.1,
+            "instruction count grew from {} to {} (bitcode: {} to {} bytes)",
+            report.before.1, report.after.1, report.bytes_before, report.bitcode.0
+        );
+    });
+}
+
+/// Gives `then` the translation of a pixel program, by options.
+fn with_translation(native: &NativeProgram, then: impl FnOnce(&dyn Fn(Options) -> super::HostShader)) {
     let target = SigElement {
         name: "SV_Target".into(),
         index: 0,
@@ -91,32 +104,73 @@ fn the_clean_up_option_reaches_the_translation() {
     let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-    let io = io::raise(&p, &native).unwrap();
-    let emit = |options| emit_with(&c, &native, &p, &st, &io, &res, options).unwrap();
-    let plain = emit(Options::default());
-    assert_eq!(
-        emit(Options {
-            shader_clean: 0,
-            ..Default::default()
-        })
-        .dxil,
-        plain.dxil
-    );
+    let io = io::raise(&p, native).unwrap();
+    then(&|options| emit_with(&c, native, &p, &st, &io, &res, options).unwrap());
+}
+
+/// Translates with the clean-up passes and runs the program without and with
+/// them on the CPU, up to `blocks` blocks: the same effects, in SSA form.
+fn checked(emit: &dyn Fn(Options) -> super::HostShader, blocks: u32) -> check::Report {
     check::arm(true);
-    let on = emit(Options {
-        shader_clean: clean::ALL,
-        ..Default::default()
-    });
+    check::block_limit(blocks);
+    let on = emit(Options { shader_clean: clean::ALL, ..Default::default() });
     let report = check::take(&on.dxil).expect("the passes ran on the module written");
     check::arm(false);
-    assert!(
-        report.after.1 <= report.before.1,
-        "instruction count grew from {} to {} (bitcode: {} to {} bytes)",
-        report.before.1, report.after.1, report.bytes_before, report.bitcode.0
-    );
+    check::block_limit(4000);
     assert_eq!(report.differs, None);
-    assert_eq!(
-        (report.ssa_before.as_deref(), report.ssa_after.as_deref()),
-        (None, None)
-    );
+    assert_eq!((report.ssa_before.as_deref(), report.ssa_after.as_deref()), (None, None));
+    report
+}
+
+/// [`colour`] behind three loops, one in the other. The inner two run `inner`
+/// times for each round of the loop around them; the outer one ends after
+/// `outer` rounds (an inline constant: -1 never comes). The red channel is the
+/// number of rounds of the outer loop.
+fn nested_loops(inner: u32, outer: u32) -> NativeProgram {
+    let mut native = colour();
+    let mut w = vec![
+        0xBE80_0380, // s_mov_b32 s0, 0
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0x8002_8102, // s_add_u32 s2, s2, 1
+        0xBF07_FF02, // s_cmp_lg_u32 s2, inner
+        inner,
+        0xBF85_FFFC, // s_cbranch_scc1 -4
+        0x8001_8101, // s_add_u32 s1, s1, 1
+        0xBF07_FF01, // s_cmp_lg_u32 s1, inner
+        inner,
+        0xBF85_FFF7, // s_cbranch_scc1 -9
+        0x8000_8100, // s_add_u32 s0, s0, 1
+        0xBF07_0000 | outer << 8, // s_cmp_lg_u32 s0, outer
+        0xBF85_FFF3, // s_cbranch_scc1 -13
+        v_mov(0, 0), // v_mov_b32 v0, s0
+        v_mov(1, 128),
+        v_mov(2, 128),
+        v_mov(3, 128),
+        0xF800_180F, // exp mrt0, v0, v1, v2, v3 done vm
+        0x0302_0100,
+        S_ENDPGM,
+    ];
+    native.code = w.drain(..).flat_map(u32::to_le_bytes).collect();
+    native
+}
+
+/// Each loop alone stays below the limit of one loop (2^14), but together they
+/// would run 1000 * 1000 * 2^14 times. The limit of the nest ends them; a nest
+/// that stays below it gives its result.
+#[test]
+fn nested_loops_end_together() {
+    const MINUS_ONE: u32 = 193;
+    // The value of the first output's first channel.
+    let red = |report: &check::Report| *report.effects[0].1.last().expect("a value");
+    with_translation(&nested_loops(1000, MINUS_ONE), |emit| {
+        let report = checked(emit, 4 * (1 << 16));
+        assert!(!report.cut, "the loops went on past the limit of the nest");
+        assert_eq!(red(&report), 1, "it left every loop in the outer one's first round");
+    });
+    with_translation(&nested_loops(30, 128 + 60), |emit| {
+        let report = checked(emit, 4 * (1 << 16));
+        assert!(!report.cut);
+        assert_eq!(red(&report), 60);
+    });
 }

@@ -26,6 +26,15 @@ use super::{Effect, Module, Tree, mask, signed};
 /// from made-up values run long).
 const MAX_BLOCKS: u32 = 4000;
 
+thread_local! {
+    static BLOCK_LIMIT: Cell<u32> = const { Cell::new(MAX_BLOCKS) };
+}
+
+/// Lets programs on this thread run `blocks` blocks instead of [`MAX_BLOCKS`].
+pub(crate) fn block_limit(blocks: u32) {
+    BLOCK_LIMIT.with(|b| b.set(blocks));
+}
+
 /// Made-up inputs a program is run on.
 pub(crate) const SEEDS: [u64; 3] = [1, 0x9E37_79B9_7F4A_7C15, 0xDEAD_BEEF_0BAD_F00D];
 
@@ -47,6 +56,8 @@ pub(crate) struct Report {
     /// Whether some run stopped at [`MAX_BLOCKS`] (the effects then compare
     /// up to there).
     pub cut: bool,
+    /// What the program did on the last input run.
+    pub effects: Vec<Event>,
     /// The bitcode's length and hash, to find the report of a container.
     pub bitcode: (usize, u64),
 }
@@ -125,6 +136,7 @@ pub(crate) fn after(m: &Module, before: Before, bitcode: &[u8], strict: bool) {
             ));
             break;
         }
+        report.effects = got;
     }
     if strict {
         assert!(
@@ -359,7 +371,7 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
     // joins, an unconditional branch): where a join's value is looked up
     // when the block it came from has none (`through`).
     let mut path: Vec<usize> = Vec::new();
-    for _ in 0..MAX_BLOCKS {
+    for _ in 0..BLOCK_LIMIT.with(Cell::get) {
         let blk = &m.blocks[b];
         lanes += 1;
         // Joins take their values together, before any is assigned.

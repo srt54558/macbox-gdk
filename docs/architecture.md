@@ -37,4 +37,6 @@ user-supplied GDK executable & DLLs (outside repo)
 - **`apps/gdk-run`**: CLI driver tying the workspace together (`inspect`, `census`, `lib-exports`, `shader-info`, `translate`, `run`, `replay`, `config`, `gpu-check`).
 - **`xtask`**: Repository compliance & asset-policy verification (`cargo xtask policy`), pre-commit hook installation, and local SDK slot auditing.
 
+[metal-support.md](metal-support.md) lists what runs on Metal 3 and Metal 4 and what each needs. How the GPU is started, how work is sent and how every exit stops it is described in [gpu-lifecycle.md](gpu-lifecycle.md).
+
 The loader integration test builds the authored `tests/fixtures/hle-probe` fixture. Metal tests use synthetic shaders and buffers. Optional SDK comparison tests require separately supplied files.

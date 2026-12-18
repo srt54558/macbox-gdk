@@ -248,10 +248,6 @@ d MACBOX_DISPATCH_CLAMPS 1
 d MACBOX_BATCH_CLAMPS 1
 d MACBOX_METAL_BC_CASTS 1
 d MACBOX_METAL_FAST_IR nobounds
-# 3: fence-split direct indirect compute only after a buffer-affecting K_BARRIER
-# following a compute write (synchronizes GPU indirect argument buffer reads
-# without the per-pipeline-switch fence overhead of =2).
-d MACBOX_METAL_DIRECT_INDIRECT_COMPUTE 3
 # Commit earlier work before each indirect compute dispatch so it never reads
 # stale GPU-written arguments (geometry flickering in and out).
 d MACBOX_METAL_INDIRECT_COMPUTE_CUT 1
@@ -357,21 +353,35 @@ SESSIONS="$WINEPREFIX/.macbox-sessions"
 mkdir -p "$SESSIONS"
 : > "$SESSIONS/$$"
 WINE_PID=""
+# A title that relaunched itself goes on in a process of its own, which Wine
+# makes a child of launchd.
+relaunched_pids() {
+    ps -axo pid=,ppid=,command= \
+        | TITLE_EXE=$(printf '%s' "$target_dir/$TARGET/release/gdk-run.exe" | tr / '\\') \
+            awk '$2 == 1 && index($0, ENVIRON["TITLE_EXE"]) { print $1 }'
+}
+# Asks these processes to end and waits until they have. No limit: they end
+# once the GPU has finished their work, and killing one before that can leave
+# the GPU stuck until the Mac restarts (docs/gpu-lifecycle.md).
+stop_title() {
+    for pid in "$@"; do
+        kill -TERM "$pid" 2> /dev/null || true
+    done
+    waited=0
+    for pid in "$@"; do
+        while kill -0 "$pid" 2> /dev/null; do
+            sleep 0.1
+            waited=$((waited + 1))
+            if [ $((waited % 100)) = 0 ]; then
+                echo "macbox: waiting for the title to stop the GPU ($((waited / 10)) s); killing it now could leave the GPU stuck until the Mac restarts" >&2
+            fi
+        done
+    done
+}
 end_prefix() {
     trap - EXIT INT TERM HUP
-    # Ask the title's Wine process to exit cleanly FIRST so macbox_metal's
-    # signal teardown drains in-flight command buffers, bumps MTLSharedEvents,
-    # and ends MTLResidencySets BEFORE wineserver -k sends SIGKILL. Hard-killing
-    # a process with active Metal residency/events wedges AGXDeviceUserClient in
-    # uninterruptible ?E (ghost GPU memory until reboot) on macOS 27.
-    if [ -n "$WINE_PID" ] && kill -0 "$WINE_PID" 2> /dev/null; then
-        kill -TERM "$WINE_PID" 2> /dev/null || true
-        wtries=0
-        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 100 ]; do
-            sleep 0.1
-            wtries=$((wtries + 1))
-        done
-    fi
+    # The title first: `wineserver -k` kills what still runs.
+    [ -z "$WINE_PID" ] || stop_title "$WINE_PID"
     rm -f "$SESSIONS/$$"
     for session in "$SESSIONS"/*; do
         [ -e "$session" ] || continue
@@ -380,6 +390,8 @@ end_prefix() {
         kill -0 "${session##*/}" 2> /dev/null && return 0
         rm -f "$session"
     done
+    # shellcheck disable=SC2046 # one argument per process
+    stop_title $(relaunched_pids)
     [ -x "$WINESERVER" ] || return 0
     "$WINESERVER" -k 2> /dev/null || true
     # Wait up to 10 s for the server to be gone.
@@ -410,4 +422,5 @@ WINE_PID=$!
 status=0
 wait "$WINE_PID" || status=$?
 WINE_PID=""
+while [ -n "$(relaunched_pids)" ]; do sleep 1; done
 exit "$status"

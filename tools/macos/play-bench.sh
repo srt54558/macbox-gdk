@@ -105,19 +105,21 @@ def check_stop():
 
 
 def stop_process(process):
-    # Scope both signals to this launch. Give run.sh time for prefix cleanup
-    # before forcing an unresponsive launcher or any surviving descendants out.
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    # Only this launch. No SIGKILL: the title ends once the GPU has finished
+    # its work, and killing it before that can leave the GPU stuck until the
+    # Mac restarts (docs/gpu-lifecycle.md).
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    waited = 0
+    while True:
         try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            break
-        if sig == signal.SIGTERM:
-            try:
-                process.wait(timeout=12)
-            except subprocess.TimeoutExpired:
-                pass
-    process.wait()
+            process.wait(timeout=10)
+            return
+        except subprocess.TimeoutExpired:
+            waited += 10
+            note(f"waiting for the title to stop the GPU ({waited} s)")
 
 
 def prepare_probe(root, tmp):

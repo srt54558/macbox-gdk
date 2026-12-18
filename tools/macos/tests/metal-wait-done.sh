@@ -171,19 +171,27 @@ int main(void)
     CHECK(got == 2 && atomic_load(&completed_word) >= got && wake_ms < 50.0, "woken: got %llu, %.3f ms after the handler",
           (unsigned long long)got, wake_ms);
 
-    // gpu_dead() while waiting (teardown, then a revoked GPU): leaves at once
+    // gpu_dead() while waiting (the stop, once the GPU is idle): leaves at once
     // and reports only what the handlers reached, never the target.
-    for (int dead = 1; dead <= 2; dead++) {
-        reset();
-        struct later d = { 10, 1, 0, dead, 0 };
-        pthread_create(&th, NULL, finish_later, &d);
-        t0 = now_ns();
-        got = wait_done_contiguous(5, now_ns() + 2000000000ull);
-        double dead_ms = ms_since(t0);
-        pthread_join(th, NULL);
-        CHECK(got == 0 && dead_ms < 100.0, "%s: got %llu after %.2f ms", dead == 1 ? "gpu_stopping" : "gpu_revoked",
-              (unsigned long long)got, dead_ms);
-    }
+    reset();
+    struct later d = { 10, 1, 0, 1, 0 };
+    pthread_create(&th, NULL, finish_later, &d);
+    t0 = now_ns();
+    got = wait_done_contiguous(5, now_ns() + 2000000000ull);
+    double dead_ms = ms_since(t0);
+    pthread_join(th, NULL);
+    CHECK(got == 0 && dead_ms < 100.0, "gpu_stopping: got %llu after %.2f ms", (unsigned long long)got, dead_ms);
+
+    // A revoked GPU alone ends no wait: earlier work still runs, and its
+    // handlers come, with an error. The stop it starts waits for them too.
+    reset();
+    struct later v = { 10, 1, 0, 2, 0 };
+    pthread_create(&th, NULL, finish_later, &v);
+    t0 = now_ns();
+    got = wait_done_contiguous(1, now_ns() + 60000000ull);
+    double revoked_ms = ms_since(t0);
+    pthread_join(th, NULL);
+    CHECK(got == 0 && revoked_ms >= 59.0, "gpu_revoked cut a wait short: got %llu after %.2f ms", (unsigned long long)got, revoked_ms);
     CHECK(atomic_load(&done_waiters) == 0, "waiters left: %llu", (unsigned long long)atomic_load(&done_waiters));
 
     reset();

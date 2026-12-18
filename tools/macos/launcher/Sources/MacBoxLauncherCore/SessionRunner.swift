@@ -245,12 +245,14 @@ public final class SessionRunner: @unchecked Sendable {
                 self.lock.unlock()
                 return
             }
+            let stopped = self.stopRequestedAt != nil
             self.processID = nil
             self.groupID = nil
             self.completedSummary = summary
             self.lock.unlock()
 
-            if exitCode == 0 {
+            // After Stop, ending by its SIGTERM is what was asked for.
+            if exitCode == 0 || (stopped && exitCode == 128 + SIGTERM) {
                 self.emit(.finished(summary))
             } else {
                 self.emit(.failed(exitCode: exitCode, logTail: log.tail, logURL: logURL))

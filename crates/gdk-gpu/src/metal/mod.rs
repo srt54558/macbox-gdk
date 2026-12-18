@@ -74,17 +74,57 @@ pub(crate) fn metal() -> Option<&'static Metal> {
         .as_ref()
 }
 
-/// Unblocks Metal shared events and ends residency before process exit so
-/// macOS never wedges `AGXDeviceUserClient` teardown. No-op if Metal was
-/// never initialized, and idempotent across repeated calls.
+/// See [`crate::shutdown`]. The bridge runs the stop once; every caller waits
+/// here until it has finished.
 pub(crate) fn shutdown() {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::SeqCst) {
+    STOPPING.store(true, Ordering::SeqCst);
+    if let Some(bridge) = bridge::loaded() {
+        let mut a = ShutdownArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { bridge.call(Call::Shutdown, &mut a) };
+    }
+}
+
+/// A stop was asked for: the GPU is not set up any more. A start either sees
+/// this after it has loaded the bridge, or the stop sees the loaded bridge,
+/// which then refuses or ends the start itself.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// What a signal or a lost GPU calls (`on_end_request`).
+static ON_END_REQUEST: OnceLock<fn(crate::EndRequest)> = OnceLock::new();
+
+/// See [`crate::on_end_request`].
+pub(crate) fn on_end_request(end: fn(crate::EndRequest)) {
+    let _ = ON_END_REQUEST.set(end);
+    if metal_if_loaded().is_some() {
+        listen_for_end();
+    }
+}
+
+/// Waits in the bridge for a signal or a lost GPU, on a thread of its own.
+fn listen_for_end() {
+    static LISTENING: std::sync::Once = std::sync::Once::new();
+    let (Some(&end), Some(bridge)) = (ON_END_REQUEST.get(), bridge::loaded()) else {
         return;
-    }
-    if let Some(Some(m)) = METAL.get() {
-        m.shutdown();
-    }
+    };
+    LISTENING.call_once(|| {
+        let listen = move || {
+            let mut a = bridge::LifeArgs { op: 1, ..Default::default() };
+            // SAFETY: the entry's struct.
+            unsafe { bridge.call(Call::Lifecycle, &mut a) };
+            if a.ok != 0 {
+                /// `STOP_NOTICE_REVOKED` in the bridge.
+                const REVOKED: u64 = 256;
+                end(match a.value {
+                    REVOKED => crate::EndRequest::GpuLost,
+                    signal => crate::EndRequest::Signal(signal as u32),
+                });
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("macbox-signal".into()).spawn(listen) {
+            tracing::warn!(%e, "no thread for signals: they stop the GPU without suspending the title");
+        }
+    });
 }
 
 /// The Metal backend if it has already been initialized, without triggering
@@ -119,17 +159,27 @@ pub(crate) fn supports_rg32_shader_atomic() -> bool {
 }
 
 /// The bridge's test switches: a save of the pipeline archive fails once when
-/// `MACBOX_TEST_ARCHIVE_FAIL_SAVE` is set. Only in the test build.
+/// `MACBOX_TEST_ARCHIVE_FAIL_SAVE` is set, and step N of the GPU's start fails
+/// with `MACBOX_TEST_START_FAIL_STEP=N`. Only in the test build.
 fn test_hooks() -> u64 {
     #[cfg(test)]
-    if std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some() {
-        return 1;
+    {
+        let step = std::env::var("MACBOX_TEST_START_FAIL_STEP").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        u64::from(std::env::var_os("MACBOX_TEST_ARCHIVE_FAIL_SAVE").is_some()) | 2 | (step << 8)
     }
+    #[cfg(not(test))]
     0
 }
 
 fn make() -> Result<Metal, String> {
+    const STOPPED: &str = "the GPU has been shut down";
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err(STOPPED.into());
+    }
     let bridge = Bridge::load()?;
+    if STOPPING.load(Ordering::SeqCst) {
+        return Err(STOPPED.into());
+    }
     // The pipeline cache folder, from this process's environment (Wine's
     // unix side does not see variables a parent set for a child process).
     let mut cache = [0u8; 1024];
@@ -159,6 +209,7 @@ fn make() -> Result<Metal, String> {
         archive_write: u64::from(std::env::var("MACBOX_METAL_ARCHIVE_WRITE").as_deref() != Ok("0"))
             | (u64::from(std::env::var("MACBOX_PREBUILD").as_deref() == Ok("1")) << 1),
         gpu_family: 0,
+        features: u64::from(cfg!(test) || bvh_builder::enabled()),
     };
     // SAFETY: the entry's struct.
     unsafe { bridge.call(Call::Init, &mut init) };
@@ -203,6 +254,7 @@ fn make() -> Result<Metal, String> {
         });
         tracing::info!("MACBOX_UNIX_WATCH: Unix-side SIGSEGV + direct mprotect fast-path active");
     }
+    listen_for_end();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -765,6 +817,7 @@ impl Metal {
 
     /// Runs [`Call::Shutdown`] to drain in-flight work, unblock shared events,
     /// and end residency before process exit.
+    #[cfg(test)]
     fn shutdown(&self) -> ShutdownArgs {
         let mut a = ShutdownArgs::default();
         // SAFETY: `ShutdownArgs` matches `struct shutdown_args` in `metal-bridge.sh`.
@@ -775,6 +828,12 @@ impl Metal {
     #[cfg(test)]
     pub(crate) fn shutdown_for_test(&self) -> ShutdownArgs {
         self.shutdown()
+    }
+
+    /// Operation `op` of the bridge's life cycle entry; the state after it.
+    #[cfg(test)]
+    pub(crate) fn life(&self, op: u64, value: u64) -> bridge::LifeArgs {
+        self.bridge.life(op, value)
     }
 
     /// The pipeline archive's counters; with `flush`, after queued

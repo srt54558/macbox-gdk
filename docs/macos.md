@@ -2,6 +2,8 @@
 
 MacBox GDK runs Xbox Series X|S (GDK) executables on Apple Silicon Macs under Rosetta 2 + patched x86_64 CrossOver Wine, translating D3D12.X directly to **Apple Metal** (`MACBOX_GPU=metal`) or via Apple's D3DMetal (`MACBOX_GPU=d3d12`).
 
+What runs on Metal 3 and on Metal 4, and the macOS version and Mac each needs, is in [metal-support.md](metal-support.md).
+
 ## Setup
 
 Run `./setup.sh` from the repository root on macOS 15+ (Apple Silicon):
@@ -54,7 +56,7 @@ tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe
 tools/macos/run.sh run --execute /path/to/your/gdk-title/your_title.exe --console series-x
 ```
 
-When MacBox exits, or `run.sh` gets Ctrl-C, SIGTERM or SIGHUP, the script stops its Wine prefix (`wineserver -k` of the same Wine and `WINEPREFIX`), so no `wineserver` or `winedevice.exe` is left behind. A prefix that another `run.sh` still uses stays up; other prefixes and Wine installs are not touched.
+When MacBox exits, or `run.sh` gets Ctrl-C, SIGTERM or SIGHUP, the script stops its Wine prefix (`wineserver -k` of the same Wine and `WINEPREFIX`), so no `wineserver` or `winedevice.exe` is left behind. It first waits for the title's process, without a limit: that process ends once the GPU has finished its work, and killing it earlier can leave the GPU stuck until the Mac restarts ([gpu-lifecycle.md](gpu-lifecycle.md)). A prefix that another `run.sh` still uses stays up; other prefixes and Wine installs are not touched.
 
 To rebuild the native Metal bridge manually:
 

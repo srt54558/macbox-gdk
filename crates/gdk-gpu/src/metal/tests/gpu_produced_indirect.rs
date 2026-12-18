@@ -163,3 +163,67 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     m.release(producer.handle);
     m.release(consumer.handle);
 }
+
+/// How long indirect dispatches take whose counts an earlier dispatch wrote:
+/// one barrier and one check each, the worst case; and what a small submission
+/// costs its thread. Measures only with `MACBOX_INDIRECT_BENCH=1`.
+#[test]
+fn indirect_dispatch_bench() {
+    let name = "indirect_dispatch_bench";
+    if std::env::var_os("MACBOX_INDIRECT_BENCH").is_none() {
+        return;
+    }
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Uav, register: 0, space: 0, visibility: Visibility::All }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    }
+    .serialize();
+    let pipeline = |code| {
+        let container = with_root_signature(code, &layout).expect("shader container");
+        m.compute_pipeline(&container, false).unwrap_or_else(|e| panic!("compute pipeline: {e}"))
+    };
+    let (producer, consumer) = (pipeline(PRODUCER), pipeline(COUNT));
+    let memory = Memory::new(1 << 16);
+    let wrapped = m.wrap(memory.at, memory.len).expect("wrapped memory");
+    const DISPATCHES: usize = 240;
+    let mut costs = Vec::new();
+    for _ in 0..4000 {
+        let mut list = Stream::default();
+        list.fill(wrapped.handle, 0x400, 16, 1);
+        let start = std::time::Instant::now();
+        let serial = m.submit(&mut list).expect("submit");
+        costs.push(start.elapsed());
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    }
+    costs.sort();
+    println!("{name}: a small submission: median {:?}, fastest {:?}", costs[costs.len() / 2], costs[0]);
+    for per_barrier in [1, 4, 16] {
+        let mut times = Vec::new();
+        for _ in 0..60 {
+            let counter = (wrapped.gpu + (OUTPUT_WORD * 4) as u64).to_le_bytes();
+            let mut list = Stream::default();
+            for i in 0..DISPATCHES {
+                if i % per_barrier == 0 {
+                    list.barrier();
+                    list.dispatch(producer.handle, producer.threads, (0, 0), &wrapped.gpu.to_le_bytes(), [1, 1, 1]);
+                    list.barrier();
+                }
+                let command = stream::Indirect::Dispatch {
+                    pipeline: consumer.handle,
+                    threads: consumer.threads,
+                    heaps: (0, 0),
+                    arguments: &counter,
+                };
+                list.indirect(command, (wrapped.handle, 0), 12, 1, None, 1 << 20);
+            }
+            let start = std::time::Instant::now();
+            let serial = m.submit(&mut list).expect("submit");
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+            times.push(start.elapsed());
+        }
+        times.sort();
+        println!("{name}: {DISPATCHES} dispatches, {per_barrier} a barrier: median {:?}, fastest {:?}", times[times.len() / 2], times[0]);
+    }
+}

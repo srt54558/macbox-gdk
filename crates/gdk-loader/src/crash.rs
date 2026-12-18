@@ -51,8 +51,9 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// Optional cleanup hook run on fatal crashes, panics, and abrupt process exit.
 static ON_FATAL_EXIT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
-/// Registers a one-time cleanup hook run when the process exits fatally
-/// (unhandled exception, panic, or detach timeout).
+/// Registers the cleanup hook run when the process exits, also fatally
+/// (unhandled exception, panic, unimplemented import, or detach timeout). It
+/// can run more than once, and on several threads at once.
 pub fn on_fatal_exit(hook: fn()) {
     let _ = ON_FATAL_EXIT.set(hook);
 }
