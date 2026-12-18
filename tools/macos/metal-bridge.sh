@@ -4709,6 +4709,9 @@ static NTSTATUS present(void *p)
                                     &fg_motion_zm, &fg_zm_w, &fg_zm_h, &fg_zm_fmt, &fg_zm_usage,
                                     fg_motion_snap.width, fg_motion_snap.height, fg_motion_snap.pixelFormat,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg.motionTextureUsage, fg_retain);
+                                comp_c = mfx_ensure_private_tex(
+                                    &fg_comp_ring[slot], &fg_comp_w[slot], &fg_comp_h[slot], &fg_comp_fmt[slot], &fg_comp_usage[slot],
+                                    out_w, out_h, asrc.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
                             }
                             if (cur_c && out_c && (!ov_src || ov_c) && (!pov_src || pov_c) && (!cur_kind || (fin_c && comp_c))) {
                                 atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
@@ -4772,7 +4775,7 @@ static NTSTATUS present(void *p)
                                 }
                                 [fg_blit updateFence:fence];
                                 [fg_blit endEncoding];
-                                if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c)) zm_c = nil;
+                                if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c, mv_sx, mv_sy, fg_retain)) zm_c = nil;
                                 // The UI mask, and motion with zero motion under it.
                                 id<MTLTexture> ui_mv = fg_motion_snap;
                                 if (cur_kind)
@@ -4812,6 +4815,8 @@ static NTSTATUS present(void *p)
                                 if (cur_kind)
                                     shown_c = fg_ui_composite(cb_interp, out_c, fin_c, comp_c) ? comp_c : fin_c;
 
+                                // `zero-motion`: the real frame's pixels over still UI.
+                                if (zm_c && comp_c && fg_ui_composite(cb_interp, out_c, cur_c, comp_c)) shown_c = comp_c;
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
@@ -5064,7 +5069,7 @@ static NTSTATUS present(void *p)
                                         &fg_motion_zm, &fg_zm_w, &fg_zm_h, &fg_zm_fmt, &fg_zm_usage,
                                         fg_motion_snap.width, fg_motion_snap.height, fg_motion_snap.pixelFormat,
                                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg.motionTextureUsage, fg_retain);
-                                    if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c)) zm_c = nil;
+                                    if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c, mv_sx, mv_sy, fg_retain)) zm_c = nil;
                                 }
                                 // The UI mask, and motion with zero motion under it.
                                 id<MTLTexture> ui_mv = fg_motion_snap;
@@ -5111,6 +5116,13 @@ static NTSTATUS present(void *p)
                                     shown_c = comp_c && fg_ui_composite(cb_interp, out_c, src, comp_c) ? comp_c : src;
                                 }
 
+                                // `zero-motion`: the real frame's pixels over still UI.
+                                if (zm_c) {
+                                    id<MTLTexture> comp_c = mfx_ensure_private_tex(
+                                        &fg_comp_ring[0], &fg_comp_w[0], &fg_comp_h[0], &fg_comp_fmt[0], &fg_comp_usage[0],
+                                        out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
+                                    if (comp_c && fg_ui_composite(cb_interp, out_c, cur_c, comp_c)) shown_c = comp_c;
+                                }
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
                                     fprintf(stderr,
