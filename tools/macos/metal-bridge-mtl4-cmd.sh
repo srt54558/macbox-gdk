@@ -1172,6 +1172,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                 id<MTLSharedEvent> _sub_ev = use_compute ? compute_order_event : queue_order_event; \
                 u64 _sub_qseq = _sub_ev ? (use_compute ? ++compute_order_seq : ++queue_order_seq) : 0; \
                 MTL4CommitOptions *_sub_opts = [MTL4CommitOptions new]; \
+                int _sub_cbt = cbt_begin(use_compute ? "submit4-cut:compute" : "submit4-cut", last_serial + 1); \
                 [_sub_opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
                     (void)scratch; (void)tlab; (void)rect_scratch; (void)depth_scratch; \
                     (void)detile_keep; (void)_sub_retain; \
@@ -1196,6 +1197,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                     } \
                     if (_dr_wsem) dispatch_semaphore_signal(_dr_wsem); \
                     dispatch_semaphore_signal(_sub_sem); \
+                    cbt_end(_sub_cbt); \
                 }]; \
                 [q4 commit:&_sub_cb count:1 options:_sub_opts]; \
                 if (_sub_qseq > 0) { \
@@ -3137,7 +3139,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
                                     }
                                 }];
                                 attach_residency(mfx_cb);
-                                [mfx_cb commit];
+                                commit_tracked(mfx_cb, "metalfx", last_serial + 1);
                                 stream_waited = 0;
                                 sub_cb_committed = 1;
                                 st_extra_cbs++;
@@ -3548,6 +3550,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         last_commit_at = committed;
 
         MTL4CommitOptions *opts4 = [MTL4CommitOptions new];
+        int cbt_slot4 = cbt_begin(use_compute ? "submit4:compute" : "submit4", serial);
         [opts4 addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)scratch; (void)tlab; (void)rect_scratch; (void)depth_scratch;
             (void)detile_keep; (void)cb_retain;
@@ -3575,6 +3578,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
             }
             mark_serial_done(serial);
             dispatch_semaphore_signal(slot_sem);
+            cbt_end(cbt_slot4);
         }];
 
         mtl4_fence_armed[qid] = fence_armed;

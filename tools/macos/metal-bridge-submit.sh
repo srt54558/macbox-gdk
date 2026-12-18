@@ -466,7 +466,7 @@ static NTSTATUS submit(void *p)
                     } \
                 }]; \
                 attach_residency(_pre_cb); \
-                [_pre_cb commit]; \
+                commit_tracked(_pre_cb, use_compute ? "submit-cut:compute" : "submit-cut", _pre_ser); \
                 detile_overflow = nil; \
                 detile_overflow_requested = 0; \
                 sub_cb_committed = 1; \
@@ -2915,7 +2915,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
-                            [mfx_cb commit];
+                            commit_tracked(mfx_cb, "metalfx", last_serial + 1);
                             START_POST_MFX_CB();
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -3027,7 +3027,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
-                            [mfx_cb commit];
+                            commit_tracked(mfx_cb, "metalfx", last_serial + 1);
                             START_POST_MFX_CB();
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -3224,7 +3224,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
-                            [mfx_cb commit];
+                            commit_tracked(mfx_cb, "metalfx", last_serial + 1);
                             START_POST_MFX_CB();
                             sub_cb_committed = 1;
                             st_extra_cbs++;
@@ -3840,7 +3840,7 @@ static NTSTATUS submit(void *p)
         attach_residency(commands);
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
-        [commands commit];
+        commit_tracked(commands, use_compute ? "submit:compute" : "submit", serial);
         open_serial = 0;
         open_qseq = 0;
         open_cb = nil;
@@ -5392,7 +5392,7 @@ static NTSTATUS rt_build(void *p)
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
             attach_residency(cb);
-            [cb commit];
+            commit_tracked(cb, "rt", 0);
             os_unfair_lock_unlock(&rt_queue_lock);
             if (a->flags & 1) {
                 [cb waitUntilCompleted];
@@ -5461,7 +5461,7 @@ static NTSTATUS rt_build(void *p)
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
             attach_residency(cb);
-            [cb commit];
+            commit_tracked(cb, "rt", 0);
             os_unfair_lock_unlock(&rt_queue_lock);
             if (a->flags & 1) {
                 [cb waitUntilCompleted];
@@ -5611,7 +5611,7 @@ static NTSTATUS rt_build(void *p)
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
             attach_residency(cb);
-            [cb commit];
+            commit_tracked(cb, "rt", 0);
             os_unfair_lock_unlock(&rt_queue_lock);
             free(refits);
             free(scratch_offs);
@@ -5756,7 +5756,7 @@ static NTSTATUS rt_build(void *p)
                 }
             }];
             attach_residency(cb);
-            [cb commit];
+            commit_tracked(cb, "rt", 0);
             pthread_mutex_unlock(&submit_lock);
         } else {
             os_unfair_lock_lock(&rt_queue_lock);
@@ -5809,7 +5809,7 @@ static NTSTATUS rt_build(void *p)
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             }];
             attach_residency(cb);
-            [cb commit];
+            commit_tracked(cb, "rt", 0);
             os_unfair_lock_unlock(&rt_queue_lock);
         }
         if (a->flags & 1) {
@@ -6286,8 +6286,46 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         if (out_res) *out_res = 0;
         return;
     }
+    long cbt_at_stop = atomic_load(&cbt_inflight);
+    u64 cbt_stop_ns = cbt_now_ns();
+    u64 exit_drain_ms = (u64)cbt_env_long("MACBOX_METAL_EXIT_DRAIN_MS", 5000);
+    // One deadline for every wait of an exit for the GPU, however many there are.
+    u64 exit_deadline_ns = cbt_stop_ns + exit_drain_ms * 1000000ull;
+
+    // An exit drains before it declares the GPU stopped. Once `gpu_stopping`
+    // is set, `wait_serial` answers "done" at once and `submit` fakes or cuts
+    // its stream. Set before the drain, those answers reach the title while
+    // the GPU still runs its work: the title pays its fences and reuses
+    // memory that queued work still reads, indirect arguments among it. A
+    // direct indirect dispatch that then fetches a rewritten group count can
+    // run for hours, and its process cannot exit. So an exit first takes
+    // `submit_lock` (a submission under way commits whole; new submissions
+    // block on the lock), waits for every committed command buffer while
+    // `wait_serial` still waits for the real completion, and only then sets
+    // `gpu_stopping`.
+    // Without the lock it stops at once, as before. A second exit while one
+    // drains (a signal beside a window close) waits for that one to stop the
+    // GPU, so it cannot bring the early answers back.
+    //   MACBOX_METAL_EXIT_DRAIN_FIRST=0   the earlier order: stop, then drain
+    static _Atomic int exit_drain_claimed;
+    int drain_first = for_exit && cbt_env_long("MACBOX_METAL_EXIT_DRAIN_FIRST", 1) != 0
+        && !atomic_load_explicit(&gpu_revoked, memory_order_acquire)
+        && !atomic_load_explicit(&gpu_stopping, memory_order_acquire);
+    if (drain_first && atomic_exchange(&exit_drain_claimed, 1) != 0) {
+        drain_first = 0;
+        while (!gpu_dead() && cbt_now_ns() < exit_deadline_ns + 1000000000ull) usleep(1000);
+    }
+    int have_submit = 0;
+    double first_drain_ms = 0;
+    if (drain_first) {
+        have_submit = trylock_mutex_ms(&submit_lock, 1000);
+        if (have_submit) {
+            cbt_wait_idle(cbt_ms_until(exit_deadline_ns));
+            first_drain_ms = (cbt_now_ns() - cbt_stop_ns) * 1e-6;
+        }
+    }
     atomic_store_explicit(&gpu_stopping, 1, memory_order_seq_cst);
-    int have_submit = trylock_mutex_ms(&submit_lock, 300);
+    if (!drain_first) have_submit = trylock_mutex_ms(&submit_lock, 300);
 
     u64 s0 = last_serial;
     u64 d0 = last_direct_serial;
@@ -6298,17 +6336,12 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
     if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:2500];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:2500];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:300];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:300];
-        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
-        all_drained = 1;
-        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
-        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) all_drained = 0;
+        // Every command buffer committed, before any event is bumped out of
+        // order. The serial events are no test of this: they say nothing of
+        // the cuts of a submit that stopped half way, of the present or of
+        // MetalFX, and a serial given out after the stop has no command
+        // buffer to signal it (waiting for one only ran into the timeout).
+        all_drained = cbt_wait_idle(cbt_ms_until(exit_deadline_ns)) == 0;
     }
 
     // Ensure async present worker is idle before ending residency so it cannot
@@ -6329,6 +6362,8 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         pthread_mutex_unlock(&ap_lock);
     }
 ap_done_wait:
+    // The present worker may have committed its job since.
+    if (for_exit && !revoked && all_drained) all_drained = cbt_wait_idle(cbt_ms_until(exit_deadline_ns)) == 0;
 
     s0 = last_serial;
     d0 = last_direct_serial;
@@ -6358,16 +6393,19 @@ ap_done_wait:
     if (for_exit && !all_drained && !revoked) {
         // Give any CBs unblocked by the event bumps a chance to retire cleanly
         // before detaching residency sets or dropping heap references.
-        usleep(100000);
-        all_drained = 1;
-        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
+        all_drained = cbt_wait_idle(2000) == 0;
     } else if ((!all_drained || revoked) && bumped > 0) {
         usleep(25000);
     }
 
-    mtl4_cmd_teardown();
-    if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
+    // Work still in flight at exit (or a submit that may be committing, its
+    // lock not ours) keeps its memory: the exit releases it, and queued work
+    // must not run against unwired or freed allocations.
+    long exit_inflight = for_exit ? atomic_load(&cbt_inflight) : 0;
+    double cbt_waited_ms = (cbt_now_ns() - cbt_stop_ns) * 1e-6;
+    int keep_resident = for_exit && !revoked && (!all_drained || exit_inflight > 0 || !have_submit);
+    if (!keep_resident) mtl4_cmd_teardown();
+    if (!keep_resident && atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
         id<MTLCommandQueue> queues[4] = { queue, compute_queue, rt_queue, ap_queue };
         id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
         for (int qi = 0; qi < 4; qi++) {
@@ -6379,7 +6417,7 @@ ap_done_wait:
     }
 
     int ended_res = 0;
-    int have_res = trylock_unfair_ms(&residency_lock, 500);
+    int have_res = keep_resident ? 0 : trylock_unfair_ms(&residency_lock, 500);
     if (have_res) {
         if (atomic_exchange(&residency_ended, 1) == 0) {
             id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
@@ -6404,7 +6442,7 @@ ap_done_wait:
         }
         os_unfair_lock_unlock(&residency_lock);
     }
-    if (for_exit && all_drained) {
+    if (for_exit && all_drained && !keep_resident) {
         if (trylock_unfair_ms(&tex_heap_lock, 200)) {
             [tex_heaps removeAllObjects];
             [tex_heaps_small removeAllObjects];
@@ -6433,8 +6471,17 @@ ap_done_wait:
     static _Atomic int rev_logged, exit_logged;
     int should_log = for_exit ? (atomic_exchange(&exit_logged, 1) == 0) : (atomic_exchange(&rev_logged, 1) == 0);
     if (should_log) {
-        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d\n",
-                why ? why : "?", all_drained, bumped, ended_res, have_submit, have_res);
+        fprintf(stderr, "macbox_metal: teardown (%s): drained=%d events_bumped=%llu residency_ended=%d locked=%d/%d inflight=%ld (%ld when stopped, %.0f ms) drain_first=%d (%.0f ms)\n",
+                why ? why : "?", all_drained, bumped, ended_res, have_submit, have_res, exit_inflight, cbt_at_stop, cbt_waited_ms,
+                drain_first, first_drain_ms);
+        if (exit_inflight > 0) {
+            const char *old_label = NULL;
+            u64 old_serial = 0;
+            u64 old_age = cbt_oldest(&old_label, &old_serial);
+            fprintf(stderr, "macbox_metal: teardown: the GPU did not finish %ld command buffers in time (oldest \"%s\", serial %llu, %.1f s); "
+                    "their memory stays resident. If the GPU stays busy after this process is gone, only a restart clears it\n",
+                    exit_inflight, old_label ? old_label : "?", (unsigned long long)old_serial, old_age * 1e-9);
+        }
         fflush(stderr);
     }
 }

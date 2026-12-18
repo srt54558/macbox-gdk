@@ -321,6 +321,10 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_MERGE_PASSES` | `0`, `1` | `1` | Merge consecutive compatible render passes. |
 | `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE` | `0`, `1`, `2`, `3` | `3` | Direct dispatch for single-record uncounted indirect compute (`3`: barrier-only fence split, `2`: dirty+pipe-switch fence split, `1`: no fence split, `0`: off). |
 | `MACBOX_METAL_SHARED_ORDER` | `0`, `1` | `0` | `1` orders command buffers on the queue by waiting on the shared event, as before. By default they wait on a plain event, which leaves no GPU idle time between them; a GPU fault then switches to the shared event. |
+| `MACBOX_METAL_EXIT_DRAIN_MS` | milliseconds | `5000` | How long an exit (window close, signal, crash handler) waits for every committed command buffer to finish before it ends residency and frees the heaps. Work still in flight after that keeps its memory resident and is named in the log. |
+| `MACBOX_METAL_EXIT_DRAIN_FIRST` | `0`, `1` | `1` | An exit first holds new submissions back and waits for the committed work while waits still tell the truth, and only then declares the GPU stopped (after which every wait answers at once). `0`: the earlier order, stopped first. |
+| `MACBOX_METAL_CB_WATCHDOG_S` | seconds, `0` | `10` | Reports a command buffer the GPU has not finished after this long, with its kind and serial (`0`: off). |
+| `MACBOX_METAL_CB_WATCHDOG_ABORT` | `0`, `1` | `0` | `1` makes the watchdog stop submissions, drain and exit when it reports, instead of letting work pile up behind a GPU that is not finishing. |
 | `MACBOX_METAL_HW_RT` | `0`, `1` | `0` | Experimental Metal hardware BLAS/TLAS acceleration structure builder. |
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
