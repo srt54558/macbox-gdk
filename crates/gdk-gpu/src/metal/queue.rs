@@ -215,6 +215,7 @@ enum SubmitJob {
         frame: u64,
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
+        pq: bool,
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
@@ -375,6 +376,7 @@ pub(crate) fn present(
     frame: u64,
     size: Option<(u32, u32)>,
     texture: Option<Arc<super::texture::MetalTexture>>,
+    pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
     crate::snap::poll_trigger(frame);
@@ -406,7 +408,7 @@ pub(crate) fn present(
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h, needs_refit);
+        m.present(frame, size, (tex_h, pq), ov_h, needs_refit);
         if crate::snap::needs_sync() {
             super::memory::wait_for_gpu();
             crate::snap::on_metal_present(frame, texture.as_ref());
@@ -428,7 +430,7 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
 }
 
 /// Diagnostic (`MACBOX_METAL_SYNC=1`, off by default): each submission
@@ -1476,11 +1478,11 @@ fn workers() {
                             finish_pending(&[pending_id]);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, pq, overlay } => {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h, false);
+                        m.present(frame, size, (tex_h, pq), ov_h, false);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1610,7 +1612,7 @@ mod tests {
     #[test]
     fn busy_gpu_coalescing_does_not_wait_for_control_jobs_or_idle_gpu() {
         let control = [
-            SubmitJob::Present { frame: 1, size: None, texture: None, overlay: None },
+            SubmitJob::Present { frame: 1, size: None, texture: None, pq: false, overlay: None },
             SubmitJob::Signal { fence: 0, value: 1, pending_id: 0 },
             SubmitJob::Sync(Arc::new((Mutex::new(false), Condvar::new()))),
         ];

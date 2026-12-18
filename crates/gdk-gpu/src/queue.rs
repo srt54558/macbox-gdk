@@ -794,6 +794,27 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
     all
 }
 
+/// The colour space (`DXGI_COLOR_SPACE_TYPE`) of each presented plane: a plane
+/// takes 72 bytes and has it at 40. Those after the first must carry its frame
+/// token. All reads are checked.
+#[cfg(windows)]
+fn plane_colour_spaces(planes: u32, plane: *const Plane) -> Vec<u32> {
+    let read_u64 = |at: usize| {
+        let mut b = [0u8; 8];
+        crate::host::read_into(at as *const u8, &mut b).then(|| u64::from_le_bytes(b))
+    };
+    let base = plane as usize;
+    if base == 0 {
+        return Vec::new();
+    }
+    let token = read_u64(base);
+    (0..planes.min(4) as usize)
+        .map(|k| base + 72 * k)
+        .take_while(|&at| token.is_some() && read_u64(at) == token)
+        .map_while(|at| read_u64(at + 40).map(|v| v as u32))
+        .collect()
+}
+
 /// Size and DXGI format of a presented resource, from the active backend.
 #[cfg(windows)]
 fn presented_texture(r: This) -> Option<(u64, u32, i32)> {
@@ -1005,7 +1026,16 @@ extern "system" fn present(
     #[cfg(windows)]
     let found = plane_resources(planes, plane_parameters);
     #[cfg(windows)]
-    let shown = shown_plane(&found);
+    let hdr_scene = crate::hdr::display_info()
+        .and_then(|_| crate::hdr::scene_plane(&plane_colour_spaces(planes, plane_parameters)))
+        .filter(|&k| k < found.len());
+    #[cfg(windows)]
+    if let Some(k) = hdr_scene {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!(frame, plane = k, planes, "the title presents its scene in HDR10"));
+    }
+    #[cfg(windows)]
+    let shown = hdr_scene.unwrap_or_else(|| shown_plane(&found));
     #[cfg(windows)]
     log_planes(frame, planes, &found, shown);
     #[cfg(windows)]
@@ -1025,7 +1055,7 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
-        crate::metal::queue::present(frame, size, texture, overlay);
+        crate::metal::queue::present(frame, size, texture, hdr_scene.is_some(), overlay);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {
@@ -1361,6 +1391,19 @@ mod tests {
         let bogus = Box::new([planes.as_ptr() as This]);
         planes[10] = bogus.as_ptr() as u64;
         assert_eq!(plane_resources(2, planes.as_ptr().cast()), vec![vec![a]]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_planes_colour_space_is_read_where_the_title_puts_it() {
+        let mut planes = [0u64; 18];
+        (planes[0], planes[5]) = (7, 0);
+        (planes[9], planes[14]) = (7, 12 | 5 << 32);
+        assert_eq!(plane_colour_spaces(2, planes.as_ptr().cast()), vec![0, 12]);
+        // What follows is not a plane of this frame.
+        planes[9] = 8;
+        assert_eq!(plane_colour_spaces(2, planes.as_ptr().cast()), vec![0]);
+        assert_eq!(plane_colour_spaces(2, std::ptr::null()), Vec::<u32>::new());
     }
 
     /// Where a queue's signal is: newer layouts have it two slots later.

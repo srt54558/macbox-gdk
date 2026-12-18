@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 41;
+pub(crate) const ABI: u64 = 42;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +60,18 @@ pub(crate) enum Call {
     HostMemory = 29,
     RumbleGamepad = 30,
     GamepadEffect = 31,
+    HdrDisplay = 32,
+}
+
+/// What HDR10 output can show, in nits (`hdr_display`); `on` 0 for SDR.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct DisplayArgs {
+    pub(crate) on: u64,
+    pub(crate) max_nits: f64,
+    pub(crate) paper_white: f64,
+    /// The MSL that puts an SDR colour into HDR10, NUL-terminated (a test runs it).
+    pub(crate) source: u64,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -403,6 +415,8 @@ pub(crate) struct PresentArgs {
     pub(crate) overlay: u64,
     /// An optional plugin overlay texture blended on top of `overlay`, or 0.
     pub(crate) plugin_overlay: u64,
+    /// 1 when `texture` is an HDR10 picture (BT.2020 in PQ).
+    pub(crate) pq: u64,
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,

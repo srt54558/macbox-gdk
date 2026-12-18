@@ -6636,5 +6636,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     host_memory,
     rumble_gamepad,
     gamepad_effect,
+    hdr_display,
 };
 OBJC

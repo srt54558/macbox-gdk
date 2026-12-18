@@ -74,6 +74,14 @@ pub(crate) fn metal() -> Option<&'static Metal> {
         .as_ref()
 }
 
+/// What HDR10 output can show, `None` when there is no backend.
+pub(crate) fn hdr_display() -> Option<bridge::DisplayArgs> {
+    let mut a = bridge::DisplayArgs::default();
+    // SAFETY: the entry's struct.
+    unsafe { metal()?.bridge.call(Call::HdrDisplay, &mut a) };
+    Some(a)
+}
+
 /// Unblocks Metal shared events and ends residency before process exit so
 /// macOS never wedges `AGXDeviceUserClient` teardown. No-op if Metal was
 /// never initialized, and idempotent across repeated calls.
@@ -950,7 +958,8 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+    /// `pq`: the picture is HDR10 (`crate::hdr`).
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, (texture, pq): (Handle, bool), overlay: Handle, refit: bool) {
         crate::drain_before::on_present();
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
@@ -960,7 +969,7 @@ impl Metal {
         let plugin_overlay = self.sync_plugin_overlay(&mut p);
         let waiting = crate::pipeline::waiting();
         let refit_word = u64::from(refit) | (waiting << 1);
-        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, plugin_overlay, ..Default::default() };
+        let mut args = PresentArgs { frame, refit: refit_word, texture, overlay, plugin_overlay, pq: u64::from(pq), ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         if args.width > 0 && args.height > 0 {

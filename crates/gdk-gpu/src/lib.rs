@@ -109,6 +109,7 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+pub mod hdr;
 #[cfg(any(windows, test))]
 mod hold;
 #[cfg(windows)]

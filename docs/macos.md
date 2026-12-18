@@ -101,6 +101,9 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_WINDOW_MAX=<WxH>` | Maximum initial window size (e.g. `1280x720`) |
 | `MACBOX_FULLSCREEN=1` | Show the title in a borderless window covering the whole display (the one under the pointer at launch, or the one `MACBOX_WINDOW_SECONDARY` names); moved to another display, it covers that one. `MACBOX_WINDOW_MAX` is then ignored. The title's render resolution is unchanged; upscaling and frame generation output at the display's size (`./macbox.sh --fullscreen`). With native ARM64 Wine, macOS then turns Game Mode on while the title is in front |
 | `MACBOX_PRESENT_PLANE=<n>` | Override presented swapchain plane index (Series S multi-plane defaults to plane `0`) |
+| `MACBOX_HDR=1` | HDR10 output on a screen with extended dynamic range (off by default; native Metal only). The title is told the luminance the best screen has room for at launch and gives its scene in HDR10; its UI plane and the overlays are converted. The room depends on the screen's brightness and its preset in System Settings; the log says how much there is (`macbox_metal: HDR:`) |
+| `MACBOX_HDR_MAX_NITS=<200..10000>` | With `MACBOX_HDR=1`: the brightest the title maps its picture to, instead of what the screen reports |
+| `MACBOX_HDR_PAPER_WHITE=<80..500>` | With `MACBOX_HDR=1`: the white of the UI and overlays, in nits (default `203`, the white of other windows) |
 | `MACBOX_PRESENT_COMPOSITE=0\|1` | Force overlay plane compositing off or on (Series S defaults to `1`) |
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
