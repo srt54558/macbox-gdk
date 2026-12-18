@@ -339,7 +339,14 @@ mod mask_skip_tests;
 #[cfg(test)]
 mod scalar_pack_tests;
 mod deltas;
+pub(crate) mod conservative_mesh;
+pub use conservative_mesh::{conservative_pixel_half, CONSERVATIVE_HALF};
+#[cfg(test)]
+mod cons_tests;
+pub use conservative_mesh::{ConsRaster, conservative_slices};
 mod rect;
+mod cons_gs;
+pub use cons_gs::{conservative_gs, conservative_row};
 pub use container::sign as sign_container;
 pub use deltas::{VERTEX_DELTA_TOP, VERTEX_DELTAS, needs_vertex_deltas, vertex_delta_gs};
 pub use rect::{rectangle_gs, right_angle};
@@ -1174,6 +1181,13 @@ pub struct Options {
     /// which takes time to make and is several times the size of the DXIL.
     /// The DXIL is the same either way. The shader cache keys on it.
     pub direct_msl: bool,
+    /// Conservative rasterization of a mesh and pixel pair translated
+    /// together ([`translate_linked`]; Mac, `MACBOX_CONSERVATIVE_RASTER`):
+    /// the mesh program grows its triangles for one viewport size and the
+    /// pixel shader discards the pixels they do not touch
+    /// (`lower::cons`). Set per pipeline by the caller; the shader cache
+    /// keys on it.
+    pub conservative: Option<ConsRaster>,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1457,6 +1471,12 @@ pub fn translate_linked(
         Ok(linked)
     };
     let Some(ps_bytes) = pixel else {
+        if options.conservative.is_some() {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "conservative rasterization without a pixel shader",
+            });
+        }
         return Ok((emit_mesh(&lower::KeptOutputs::new())?, None));
     };
     let pp = prepare(ps_bytes)?;
@@ -1511,9 +1531,66 @@ pub fn translate_linked(
         let live_clip = if merge >= 7 && !reads_clip { lower::idle_clip(&mp.p, &mp.io, &outputs) } else { Vec::new() };
         lower::plan_merge(&mut reads, &outputs, merge == 2, merge >= 3, merge >= 4, merge == 5, merge >= 6, soft_clip, &live_clip);
     }
+    if options.conservative.is_some() {
+        // Mac (`lower::cons`): the triangle's corners take the row after
+        // every console output row in both stages (merging and reordering
+        // keep to those rows), and the mesh program blends each output as
+        // the pixel shader interpolates it, so the pixel shader is made
+        // first.
+        let outputs = match mp.c.part(FourCC::OSG1) {
+            Some(part) => signature(part.data)?,
+            None => Vec::new(),
+        };
+        let row = outputs.iter().filter_map(|e| e.row).max().map_or(0, |r| r + 1);
+        let rows = options.conservative.map_or(2, |c| c.rows());
+        if row + rows > 32 {
+            return Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "conservative rasterization: no row is left for the triangle",
+            });
+        }
+        reads.insert((lower::CONS_ROW_KEY.to_string(), 0), row as u8);
+        let linked_ps = emit_pruned(&ps_in, options, Some(&reads))?;
+        for (name, index, interp) in lower::take_pixel_interps() {
+            reads.insert((format!("{}{name}", lower::CONS_INTERP_KEY), index), interp);
+        }
+        let linked_ms = emit_mesh(&reads)?;
+        return Ok((linked_ms, Some(linked_ps)));
+    }
     let linked_ms = emit_mesh(&reads)?;
     let linked_ps = emit_pruned(&ps_in, options, Some(&reads))?;
     Ok((linked_ms, Some(linked_ps)))
+}
+
+/// Mac (`MACBOX_CONSERVATIVE_RASTER`, `cons_gs`): the pixel shader of a
+/// vertex pipeline drawn conservatively, with the geometry shader that
+/// grows the vertex program's triangles for it. `vs` is the vertex
+/// program's host translation (its output signature is what the geometry
+/// shader passes on); `options.conservative` says the viewport size.
+pub fn translate_pixel_conservative(vs: &[u8], pixel: &[u8], options: Options) -> Result<(HostShader, Vec<u8>), ShaderError> {
+    let pp = prepare(pixel)?;
+    if pp.native.stage != HwStage::Ps {
+        return Err(ShaderError::Malformed("conservative rasterization: not a pixel shader"));
+    }
+    let ps_in = EmitInput { c: &pp.c, native: &pp.native, p: &pp.p, st: &pp.st, io: &pp.io, res: &pp.res };
+    pixel_conservative(vs, &ps_in, options)
+}
+
+/// [`translate_pixel_conservative`] of a prepared pixel shader.
+fn pixel_conservative(vs: &[u8], ps_in: &EmitInput, options: Options) -> Result<(HostShader, Vec<u8>), ShaderError> {
+    let cons = options.conservative.ok_or(ShaderError::Malformed("conservative rasterization not asked"))?;
+    let full_ps = emit_pruned(ps_in, options, None)?;
+    let mut reads = pixel_input_reads(&full_ps.dxil)?;
+    let row = conservative_row(vs, &full_ps.dxil)?;
+    if row + cons.rows() > 32 {
+        return Err(ShaderError::Unsupported { offset: 0, what: "conservative rasterization: no row is left for the triangle" });
+    }
+    reads.insert((lower::CONS_ROW_KEY.to_string(), 0), row as u8);
+    let _ = lower::take_pixel_interps();
+    let ps = emit_pruned(ps_in, options, Some(&reads))?;
+    let interps = lower::take_pixel_interps();
+    let gs = conservative_gs(vs, cons, row, &interps)?;
+    Ok((ps, gs))
 }
 
 struct EmitInput<'a> {
@@ -1808,6 +1885,7 @@ fn emit_form_with(
             mesh_exact: options.mesh_exact,
             agx_fast_valu: if options.fast_fp { options.agx_fast_valu } else { 0 },
             direct_msl: options.direct_msl,
+            conservative: options.conservative,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

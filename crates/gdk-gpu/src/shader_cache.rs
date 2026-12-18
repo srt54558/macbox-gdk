@@ -767,6 +767,38 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And a conservative-rasterization pair (`MACBOX_CONSERVATIVE_RASTER`,
+    // per pipeline, viewport size and slice); `None` for every other
+    // translation: nothing.
+    let key = if let Some(c) = options.conservative {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"conservative raster v1");
+        h.update(&c.width.to_le_bytes());
+        h.update(&c.height.to_le_bytes());
+        h.update(&[c.slice, c.slices]);
+        if c.adaptive {
+            h.update(b"adaptive");
+        }
+        if c.depth_clip {
+            h.update(b"depth clip");
+        }
+        if c.edge_on != 0 {
+            h.update(b"edge on");
+            h.update(&[c.edge_on]);
+        }
+        if c.clamp {
+            h.update(b"clamp");
+        }
+        // `MACBOX_CONSERVATIVE_THIN`: only when set, so the default keeps its keys.
+        let half = c.half();
+        if half != gdk_shader::emit::CONSERVATIVE_HALF {
+            h.update(&half.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -865,6 +897,8 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         agx_fast_valu: crate::mac_switches::agx_fast_valu(),
         #[cfg(windows)]
         direct_msl: crate::pipeline::metal::wants_msl(),
+        // Set per pipeline (`crate::pipeline::metal::cons_raster_on`).
+        conservative: None,
         #[cfg(not(windows))]
         direct_msl: false,
     }
@@ -1576,6 +1610,43 @@ mod tests {
         let off = gdk_shader::emit::Options::default();
         let on = gdk_shader::emit::Options { direct_msl: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
+    }
+
+    /// A conservative pair keys on its size and slice; without it the key
+    /// is the one every other translation has.
+    #[test]
+    fn the_cache_keys_on_conservative_raster() {
+        use gdk_shader::emit::ConsRaster;
+        let off = gdk_shader::emit::Options::default();
+        let at = |width, height, slice, slices| gdk_shader::emit::Options {
+            conservative: Some(ConsRaster { width, height, slice, slices, adaptive: false, depth_clip: false, thin: false, edge_on: 0, clamp: false }),
+            ..off
+        };
+        let clipped = gdk_shader::emit::Options {
+            conservative: Some(ConsRaster { width: 1280, height: 720, slice: 0, slices: 2, adaptive: false, depth_clip: true, thin: false, edge_on: 0, clamp: false }),
+            ..off
+        };
+        let keys = [
+            translation_build(off),
+            translation_build(at(1280, 720, 0, 2)),
+            translation_build(at(1280, 720, 1, 2)),
+            translation_build(at(1920, 1080, 0, 2)),
+            translation_build(clipped),
+            translation_build(gdk_shader::emit::Options {
+                conservative: Some(ConsRaster { width: 1280, height: 720, slice: 0, slices: 2, adaptive: false, depth_clip: true, thin: false, edge_on: 70, clamp: false }),
+                ..off
+            }),
+            translation_build(gdk_shader::emit::Options {
+                conservative: Some(ConsRaster { width: 1280, height: 720, slice: 0, slices: 2, adaptive: false, depth_clip: true, thin: false, edge_on: 0, clamp: true }),
+                ..off
+            }),
+        ];
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j], "{i} {j}");
+            }
+        }
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options::default()));
     }
 
     #[test]

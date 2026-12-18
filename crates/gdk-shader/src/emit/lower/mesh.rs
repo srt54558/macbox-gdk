@@ -800,6 +800,9 @@ impl Lower<'_> {
     // the host the unused vertex and primitive slots. Pass the program's own
     // counts if that shows in frame time.
     pub(super) fn mesh_prologue(&mut self, mesh: Mesh) -> Result<(), Why> {
+        if self.cons_mesh_wanted() {
+            return self.cons_prologue(mesh);
+        }
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");

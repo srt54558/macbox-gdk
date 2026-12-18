@@ -142,6 +142,7 @@ const EARLY: Mac = Mac {
     mesh_exact: false,
     agx_fast_valu: 0,
     direct_msl: false,
+    conservative: None,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -320,6 +321,7 @@ const WRITERS: Mac = Mac {
     mesh_exact: false,
     agx_fast_valu: 0,
     direct_msl: false,
+    conservative: None,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

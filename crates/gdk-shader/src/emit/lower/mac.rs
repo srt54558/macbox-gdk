@@ -274,6 +274,9 @@ pub(crate) struct Mac {
     pub agx_fast_valu: u8,
     /// Metal source beside the DXIL (`emit::Options::direct_msl`).
     pub direct_msl: bool,
+    /// Conservative rasterization of a linked mesh and pixel pair
+    /// (`emit::Options::conservative`; `lower::cons`).
+    pub conservative: Option<crate::emit::ConsRaster>,
 }
 
 thread_local! {
@@ -393,6 +396,8 @@ impl Lower<'_> {
             // A discard that stands in for the clipper must come before
             // the depth write (`Lower::soft_clip`).
             && !self.s.inputs.iter().any(|e| e.kind == 0 && e.name == super::mesh::CLIP_NAME)
+            // Nor the conservative test's (`Lower::cons_pixel_test`).
+            && !self.s.inputs.iter().any(|e| e.kind == 0 && e.name == super::cons::CONS_NAME)
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }

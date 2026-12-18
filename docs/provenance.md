@@ -3,6 +3,7 @@
 | Component | Source and notice |
 |---|---|
 | XMA decoder and tables | Adapted from FFmpeg's `libavcodec/wmaprodec.c` and `wmaprodata.h` under LGPL-2.1-or-later. The Rust files identify the upstream copyright holders and their GPL licensing choice. |
+| Conservative rasterization emulation | Adapted from Mullion (`https://github.com/dttdrv/mullion`, a fork of DXMT) at commit `4a1038d` under [LGPL-2.1](licenses/LGPL-2.1.txt). The adapted files keep Mullion's license header; [PROVENANCE-conservative.md](../PROVENANCE-conservative.md) lists what was taken and what changed. |
 | Texture layout | AMD addrlib, distributed with Mesa. The MIT notice accompanies `crates/gdk-formats/src/texture.rs`. |
 | GFX10 opcode names | Generated from Mesa's `aco_opcodes.py` at tag `mesa-22.3.0`. The Valve copyright and permission notice accompany `crates/gdk-shader/src/gfx10/opcodes.rs`. |
 | Wine patches | The patches in `tools/macos/patches` declare [LGPL-2.1](licenses/LGPL-2.1.txt)-or-later. The view-tree patch identifies related upstream work. Its exact backport history and the original author of the host-mapping patch still need confirmation. The directory restart, CoreAudio timer, and `dbghelp` DWARF bounds-check patches target the public CrossOver 26.3.0 Wine source and are verified with authored x86-64 Windows probes. |

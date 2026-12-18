@@ -252,7 +252,139 @@ pub(crate) struct MetalPipeline {
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
     rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+    /// `MACBOX_CONSERVATIVE_RASTER`: what a mesh pipeline that asks for
+    /// conservative rasterization needs to build its emulating variants
+    /// ([`MetalPipeline::conservative_variants`]).
+    cons: Option<Box<ConsSrc>>,
 }
+
+/// `MACBOX_CONSERVATIVE_RASTER=1` (off by default): mesh pipelines that ask
+/// for conservative rasterization draw with variants that emulate it
+/// (Mullion's tier-1 emulation, `gdk_shader::emit::Options::conservative`):
+/// the mesh program grows each triangle, the pixel shader discards the
+/// pixels it does not touch. Read once.
+pub(crate) fn cons_raster_on() -> bool {
+    cons_raster_mode() != 0
+}
+
+/// `MACBOX_CONSERVATIVE_RASTER`: 0 off, 1 every conservative-raster mesh
+/// pipeline, 2 (`scene`) only the visible scene (wire) pipeline. Read once.
+/// `MACBOX_CONSERVATIVE_ADAPTIVE=1`: the scene (wire) pipeline's emulation
+/// widens thin triangles to about a pixel and leaves thicker ones about
+/// their own width (near wires no thicker than drawn).
+fn cons_adaptive() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_CONSERVATIVE_ADAPTIVE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `MACBOX_CONSERVATIVE_EDGE_ON=<degrees>` (1..=89; 0 or unset off): the
+/// scene pipeline's faces turned more than that from the eye are not
+/// widened (`gdk_shader::emit::ConsRaster::edge_on`).
+fn cons_edge_on() -> u8 {
+    static DEG: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *DEG.get_or_init(|| {
+        std::env::var("MACBOX_CONSERVATIVE_EDGE_ON").ok().and_then(|v| v.trim().parse::<u8>().ok()).map_or(0, |d| d.min(89))
+    })
+}
+
+/// `MACBOX_CONSERVATIVE_CLAMP=1`: the scene pipeline's sub-pixel triangles
+/// do not extrapolate their outputs (`gdk_shader::emit::ConsRaster::clamp`).
+fn cons_clamp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_CONSERVATIVE_CLAMP").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `MACBOX_CONSERVATIVE_VERTEX=1` (off by default): vertex pipelines are
+/// emulated too, through the geometry emulation. Off, they keep
+/// `MACBOX_METAL_CONSERVATIVE`'s sub-pixel repeat; the vertex path made
+/// far trees flicker in a title, so it stays opt-in.
+fn cons_vertex() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_CONSERVATIVE_VERTEX").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn cons_raster_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("MACBOX_CONSERVATIVE_RASTER").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("scene") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::warn!(mode, "metal: conservative rasterization emulation on for conservative-raster mesh pipelines (MACBOX_CONSERVATIVE_RASTER)");
+        }
+        mode
+    })
+}
+
+/// What a conservative-raster pipeline's emulating variants are made of.
+enum ConsProgram {
+    /// Its mesh program, translated again with the pixel shader per
+    /// viewport size and slice.
+    Mesh(Arc<Shader>),
+    /// Its vertex program (host translation, and container with its root
+    /// signature), run by the converter's geometry emulation with a
+    /// geometry shader that grows its triangles
+    /// (`gdk_shader::emit::conservative_gs`).
+    Vertex { dxil: Vec<u8>, container: Vec<u8>, hash: String },
+}
+
+/// The source of a conservative-raster pipeline's emulating variants and
+/// the variants built so far.
+struct ConsSrc {
+    program: ConsProgram,
+    pixel: Arc<Shader>,
+    targets: RenderTargets,
+    threads: [u64; 3],
+    /// Pipelines one draw takes, each drawing its share of a group's
+    /// triangles (`gdk_shader::emit::conservative_slices`).
+    slices: u8,
+    /// What the log lines say about the pipeline.
+    scene: bool,
+    writes_uavs: bool,
+    /// The pipeline clips depth (`ConsRaster::depth_clip`): its emulated
+    /// draws clamp depth instead (`MetalPipeline::cons_raster`).
+    depth_clip: bool,
+    state: std::sync::Mutex<ConsState>,
+}
+
+/// A viewport size and its conservative variants (`None`: they cannot be
+/// made, said once).
+type ConsBuilt = ((u32, u32), Option<ConsVariants>);
+
+/// A pipeline's conservative variants for one viewport size: a mesh
+/// pipeline's one per slice (a draw is made once with each), or a vertex
+/// pipeline's one, drawn through the geometry emulation with `geometry`'s
+/// sizes.
+#[derive(Clone)]
+pub(crate) struct ConsVariants {
+    pub(crate) handles: Arc<[Handle]>,
+    pub(crate) geometry: Option<GeometrySizes>,
+}
+
+impl ConsSrc {
+    /// The first stage's hash, for the log lines.
+    fn first_hash(&self) -> &str {
+        match &self.program {
+            ConsProgram::Mesh(m) => &m.hash,
+            ConsProgram::Vertex { hash, .. } => hash,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConsState {
+    built: Vec<ConsBuilt>,
+    /// Whether the one-time "applied" line was logged.
+    said: bool,
+    /// Whether the one-time "too many sizes" line was logged.
+    full_said: bool,
+}
+
+/// Viewport sizes a pipeline keeps conservative variants for; draws at more
+/// sizes take the pipeline as it is.
+const CONS_SIZES: usize = 8;
 
 struct RectGsSource {
     vs_dxil: Vec<u8>,
@@ -279,6 +411,134 @@ impl MetalPipeline {
         }
         self.handle = 0;
         self.depth = 0;
+    }
+
+    /// `MACBOX_CONSERVATIVE_RASTER`: the Metal handles of this pipeline's
+    /// conservative variants for a `width` by `height` viewport, one per
+    /// slice (a draw is made once with each), built on first use; `None`
+    /// (the caller draws with the pipeline as it is) when the switch is
+    /// off, the pipeline is not a candidate, or the variants cannot be made
+    /// (translation, Metal's limits, Metal refusing them), said once.
+    /// The raster state an emulated draw of this pipeline takes: depth
+    /// clamped where the pipeline clips it (the variants' pixel shader
+    /// clips instead, `ConsRaster::depth_clip`).
+    pub(crate) fn cons_raster(&self) -> Raster {
+        Raster { clip: 1, ..self.raster }
+    }
+
+    pub(crate) fn conservative_variants(&self, width: u32, height: u32) -> Option<ConsVariants> {
+        let src = self.cons.as_deref()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut st = src.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, v)) = st.built.iter().find(|(k, _)| *k == (width, height)) {
+            return v.clone();
+        }
+        if st.built.len() >= CONS_SIZES {
+            if !st.full_said {
+                st.full_said = true;
+                tracing::warn!(
+                    first = %src.first_hash(), width, height, sizes = CONS_SIZES,
+                    "metal: conservative raster emulation: too many viewport sizes; this size keeps the sub-pixel repeat"
+                );
+            }
+            return None;
+        }
+        let t = std::time::Instant::now();
+        let built = match self.build_conservative(src, width, height) {
+            Ok(v) => Some(v),
+            Err(reason) => {
+                tracing::warn!(
+                    first = %src.first_hash(), pixel = %src.pixel.hash, width, height, reason = %reason,
+                    "metal: conservative raster emulation fell back; the pipeline draws as it is at this size"
+                );
+                None
+            }
+        };
+        st.built.push(((width, height), built.clone()));
+        if built.is_some() && !st.said {
+            st.said = true;
+            tracing::warn!(
+                first = %src.first_hash(),
+                pixel = %src.pixel.hash,
+                kind = if matches!(src.program, ConsProgram::Mesh(_)) { "mesh" } else { "vertex" },
+                build_ms = t.elapsed().as_millis() as u64,
+                scene = src.scene,
+                writes_uavs = src.writes_uavs,
+                slices = src.slices,
+                depth_clip = src.depth_clip,
+                depth = self.depth != 0,
+                cull = self.raster.cull,
+                width,
+                height,
+                "metal: conservative raster emulation applied"
+            );
+        }
+        built
+    }
+
+    fn build_conservative(&self, src: &ConsSrc, width: u32, height: u32) -> Result<ConsVariants, String> {
+        let m = crate::metal::metal().ok_or("no Metal device")?;
+        let mesh = match &src.program {
+            ConsProgram::Mesh(mesh) => mesh,
+            ConsProgram::Vertex { dxil, container, .. } => {
+                let cons = gdk_shader::emit::ConsRaster { width, height, slice: 0, slices: 1, adaptive: false, depth_clip: src.depth_clip, thin: false, edge_on: 0, clamp: false };
+                let (ps, gs) = super::translate_vertex_conservative(dxil, &src.pixel, cons).map_err(|e| format!("translation: {e}"))?;
+                let ps_c = with_root_signature(&ps.dxil, &self.layout.root.for_stage(Visibility::Pixel).serialize())
+                    .map_err(|e| format!("pixel root signature: {e}"))?;
+                let p = m
+                    .render_pipeline(Program::Geometry { vertex: container, geometry: &gs }, Some(&ps_c), &src.targets, &[])
+                    .map_err(|e| format!("Metal refused the variant: {e}"))?;
+                MADE[3].fetch_add(1, Ordering::Relaxed);
+                return Ok(ConsVariants { handles: Arc::from(vec![p.handle]), geometry: Some(p.threads) });
+            }
+        };
+        let mut handles = Vec::with_capacity(usize::from(src.slices));
+        for slice in 0..src.slices {
+            let cons = gdk_shader::emit::ConsRaster {
+                width,
+                height,
+                slice,
+                slices: src.slices,
+                adaptive: src.scene && cons_adaptive(),
+                depth_clip: src.depth_clip,
+                // `MACBOX_CONSERVATIVE_THIN` and `_ADAPTIVE` shrink only the
+                // scene (wire) pipeline's square; the visibility passes keep it whole.
+                thin: src.scene,
+                edge_on: if src.scene { cons_edge_on() } else { 0 },
+                clamp: src.scene && cons_clamp(),
+            };
+            let (ms, ps) = super::translate_linked_conservative(mesh, &src.pixel, cons)
+                .map_err(|e| format!("translation: {e}"))?;
+            let outputs = gdk_shader::emit::mesh_outputs(&ms.dxil).ok_or("no mesh outputs")?;
+            if outputs.metal_bytes() > gdk_shader::emit::METAL_MESH_OUTPUT_BYTES {
+                return Err(format!(
+                    "mesh outputs over Metal's 32 KiB ({} bytes for {} vertices)",
+                    outputs.metal_bytes(),
+                    outputs.vertices
+                ));
+            }
+            // The arguments a draw binds are the pipeline's: its layout's root
+            // signatures (a linked pair may use less of them).
+            let own = layout(&[(&ms, Visibility::Mesh), (&ps, Visibility::Pixel)], false, true);
+            if own != self.layout {
+                tracing::debug!(mesh = %mesh.hash, "metal: conservative variant binds a subset of the pipeline's layout");
+            }
+            let mesh_c = with_root_signature(&ms.dxil, &self.layout.root.for_stage(Visibility::Mesh).serialize())
+                .map_err(|e| format!("mesh root signature: {e}"))?;
+            let ps_c = with_root_signature(&ps.dxil, &self.layout.root.for_stage(Visibility::Pixel).serialize())
+                .map_err(|e| format!("pixel root signature: {e}"))?;
+            let p = m
+                .render_pipeline(Program::Mesh(&mesh_c), Some(&ps_c), &src.targets, &[])
+                .map_err(|e| format!("Metal refused the variant: {e}"))?;
+            if p.threads != src.threads {
+                return Err(format!("the variant has other thread counts ({:?}, want {:?})", p.threads, src.threads));
+            }
+            MADE[2].fetch_add(1, Ordering::Relaxed);
+            handles.push(p.handle);
+        }
+        Ok(ConsVariants { handles: Arc::from(handles), geometry: None })
     }
 
     /// Returns the Metal handle and geometry sizes for drawing this pipeline
@@ -887,6 +1147,7 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
+                    cons: None,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -966,9 +1227,18 @@ impl MetalPipeline {
         let mut reads_typed_buffer = false;
         let mut writes_buf_uavs = false;
         let mut writes_title_memory = false;
-        for (s, _) in &stages {
+        // Whether the mesh (or vertex) program itself writes memory: running
+        // it once per slice (or the geometry emulation's object stage, once
+        // per triangle corner) would write more than once
+        // (`MACBOX_CONSERVATIVE_RASTER`).
+        let mut first_writes = false;
+        for (s, v) in &stages {
+            let first = matches!(*v, Visibility::Mesh | Visibility::Vertex);
             if let Some(t) = s.translated() {
                 let acc = ComputeAccess::from_translated(t);
+                if first {
+                    first_writes = acc.uav_write_mask != 0 || acc.writes_title_memory;
+                }
                 writes_tex_uavs |= (acc.uav_write_mask & 2) != 0;
                 reads_typed_buffer |= t.reads_typed_buffer;
                 writes_buf_uavs |= (acc.uav_write_mask & 1) != 0;
@@ -978,8 +1248,82 @@ impl MetalPipeline {
                 reads_typed_buffer = true;
                 writes_buf_uavs = true;
                 writes_title_memory = true;
+                first_writes |= first;
             }
         }
+        // `MACBOX_CONSERVATIVE_RASTER`: a pipeline that asks for
+        // conservative rasterization gets its emulating variants at draw
+        // time, per viewport size; every such pipeline says once what
+        // becomes of it.
+        let cons = if raster.conservative && cons_raster_on() && (cons_raster_mode() == 1 || raster.scene) {
+            let first_hash = stages[0].0.hash.to_string();
+            let kind = if is_mesh { "mesh" } else if geometry.is_some() { "geometry" } else { "vertex" };
+            let writes_uavs = writes_tex_uavs || writes_buf_uavs || writes_title_memory;
+            let max_primitives = mesh
+                .and_then(|m| m.translated())
+                .and_then(|t| gdk_shader::emit::mesh_outputs(&t.host.dxil))
+                .map_or(0, |o| o.primitives)
+                // A lane exports its own primitive.
+                .min(pipeline.threads[0] as u32);
+            let slices = if is_mesh { gdk_shader::emit::conservative_slices(max_primitives) } else { 1 };
+            let not = if find("pixel").is_none() {
+                Some("no pixel shader")
+            } else if !is_mesh && !cons_vertex() {
+                Some("vertex pipeline without MACBOX_CONSERVATIVE_VERTEX=1 (it keeps the sub-pixel repeat)")
+            } else if is_mesh && slices > 1 && first_writes {
+                Some("the mesh program writes memory and its triangles need several slices")
+            } else if is_mesh && slices > 255 {
+                Some("too many slices")
+            } else if !is_mesh && geometry.is_some() {
+                Some("a rectangle list's geometry pipeline")
+            } else if !is_mesh && !inputs.is_empty() {
+                Some("a vertex pipeline with an input layout (the geometry emulation reads none)")
+            } else if !is_mesh && targets.topology != 3 {
+                Some("a vertex pipeline not drawing triangles")
+            } else if !is_mesh && first_writes {
+                Some("the vertex program writes memory (the geometry emulation runs it once per corner)")
+            } else {
+                None
+            };
+            let program = match (not, mesh) {
+                (Some(_), _) => None,
+                (None, Some(ms)) => Some(ConsProgram::Mesh(ms.clone())),
+                (None, None) => stages[0]
+                    .0
+                    .translated()
+                    .map(|t| ConsProgram::Vertex { dxil: t.host.dxil.clone(), container: containers[0].clone(), hash: first_hash.clone() }),
+            };
+            match (program, find("pixel")) {
+                (Some(program), Some(ps)) => {
+                    tracing::warn!(
+                        first = %first_hash, pixel = %ps.hash, kind, scene = raster.scene, writes_uavs, slices,
+                        max_primitives, depth_clip = raster.clip == 0,
+                        "metal: conservative raster emulation: candidate pipeline (variants built at first draw)"
+                    );
+                    Some(Box::new(ConsSrc {
+                        program,
+                        pixel: ps.clone(),
+                        targets,
+                        threads: pipeline.threads,
+                        slices: slices as u8,
+                        scene: raster.scene,
+                        writes_uavs,
+                        depth_clip: raster.clip == 0,
+                        state: std::sync::Mutex::new(ConsState::default()),
+                    }))
+                }
+                _ => {
+                    tracing::warn!(
+                        hash = %first_hash, kind, scene = raster.scene, writes_uavs,
+                        reason = not.unwrap_or("not translated"),
+                        "metal: conservative raster emulation not used; the pipeline keeps MACBOX_METAL_CONSERVATIVE's repeat"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -1001,6 +1345,7 @@ impl MetalPipeline {
             static_samplers,
             rect_gs_src: std::sync::Mutex::new(rect_gs_src),
             rect_gs: std::sync::OnceLock::new(),
+            cons,
         }))
     }
 }

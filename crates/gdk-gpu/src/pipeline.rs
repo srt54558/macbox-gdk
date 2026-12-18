@@ -330,6 +330,13 @@ impl Shader {
                                 && gdk_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
                     });
+                    // `MACBOX_CONSERVATIVE_RASTER`: a mesh program and a pixel
+                    // shader may be translated again, as a conservative pair,
+                    // once a pipeline asks for conservative rasterization.
+                    let keep = keep
+                        || (matches!(self.stage, "mesh" | "pixel")
+                            && done.0.is_ok()
+                            && crate::pipeline::metal::cons_raster_on());
                     let need_counted_source = self.stage == "compute"
                         && self.options.is_none() && self.counted.get().is_none()
                         && self.spilled.get().is_none()
@@ -651,6 +658,51 @@ impl Shader {
             counted: OnceLock::new(),
         })
     }
+}
+
+/// `MACBOX_CONSERVATIVE_RASTER`: a mesh program and its pixel shader
+/// translated together for conservative rasterization (`cons`:
+/// `gdk_shader::emit::Options::conservative`), through the shader cache
+/// under a key of its own (not memoized here: the caller keeps what it
+/// builds); `Err` says why not.
+#[cfg(windows)]
+pub(crate) fn translate_linked_conservative(
+    ms: &Shader,
+    ps: &Shader,
+    cons: gdk_shader::emit::ConsRaster,
+) -> Result<(gdk_shader::emit::HostShader, gdk_shader::emit::HostShader), String> {
+    let options = gdk_shader::emit::Options { conservative: Some(cons), ..crate::runtime_options() };
+    let (translated, _) = crate::shader_cache::host_linked(&ms.full_hash, Some(&ps.full_hash), options, merge_mesh_rows(), || {
+        let load = |s: &Shader| {
+            let mut c = s.container.lock().unwrap_or_else(|e| e.into_inner());
+            s.reload_container(&mut c);
+            c.clone()
+        };
+        (load(ms), Some(load(ps)))
+    });
+    match translated? {
+        (mesh, Some(pixel)) => Ok((mesh, pixel)),
+        (_, None) => Err("no pixel shader came back".to_string()),
+    }
+}
+
+/// `MACBOX_CONSERVATIVE_RASTER`: the pixel shader `ps` of a vertex pipeline
+/// drawn conservatively for `cons`, and the geometry shader that grows the
+/// triangles of the vertex program whose host translation is `vs`
+/// (`gdk_shader::emit::translate_pixel_conservative`).
+#[cfg(windows)]
+pub(crate) fn translate_vertex_conservative(
+    vs: &[u8],
+    ps: &Shader,
+    cons: gdk_shader::emit::ConsRaster,
+) -> Result<(gdk_shader::emit::HostShader, Vec<u8>), String> {
+    let options = gdk_shader::emit::Options { conservative: Some(cons), ..crate::runtime_options() };
+    let bytes = {
+        let mut c = ps.container.lock().unwrap_or_else(|e| e.into_inner());
+        ps.reload_container(&mut c);
+        c.clone()
+    };
+    gdk_shader::emit::translate_pixel_conservative(vs, &bytes, options).map_err(|e| e.to_string())
 }
 
 /// Re-translates a mesh shader together with its paired pixel shader (if any)

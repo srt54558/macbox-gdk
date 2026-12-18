@@ -404,6 +404,13 @@ pub(crate) struct Recording {
     discarded: Vec<Handle>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
+    /// `MACBOX_CONSERVATIVE_RASTER`: the conservative variants the draw
+    /// being recorded binds (the first bound by `bind_draw`, the others
+    /// drawn again by `conservative_repeat`); `None` for every other draw.
+    cons_draw: Option<Arc<[Handle]>>,
+    /// `MACBOX_CONSERVATIVE_RASTER`: a vertex pipeline's conservative variant
+    /// draws through the geometry emulation with these sizes.
+    cons_geometry: Option<crate::metal::stream::GeometrySizes>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
     pass_sc_dirty: bool,
@@ -2634,7 +2641,18 @@ impl Recording {
             && p.rect_inputs.is_empty())
         .then(|| p.rect_geometry().map(|(h, _)| h))
         .flatten();
-        let use_geo = p.geometry.is_some() || lazy_rect_handle.is_some();
+        // `MACBOX_CONSERVATIVE_RASTER`: a conservative-raster pipeline draws
+        // with its emulating variants for the first viewport's size (a
+        // vertex pipeline's through the geometry emulation, triangle lists
+        // only).
+        let cons = if p.raster.conservative && expand.is_none() && self.topology != RECTANGLE_LIST {
+            self.conservative_variants(p).filter(|v| v.geometry.is_none() || self.topology == TRIANGLE_LIST)
+        } else {
+            None
+        };
+        self.cons_geometry = cons.as_ref().and_then(|v| v.geometry);
+        self.cons_draw = cons.map(|v| v.handles);
+        let use_geo = p.geometry.is_some() || lazy_rect_handle.is_some() || self.cons_geometry.is_some();
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
@@ -2713,13 +2731,15 @@ impl Recording {
                 expanded_slots.push((slot, buf.handle, v.stride));
             }
         }
+        let cons_handle = self.cons_draw.as_ref().and_then(|h| h.first().copied());
         let s = &mut self.current.stream;
-        let rpipe_handle = lazy_rect_handle.unwrap_or(p.handle);
+        let rpipe_handle = cons_handle.or(lazy_rect_handle).unwrap_or(p.handle);
         if self.pass_rpipe != Some((rpipe_handle, p.depth)) {
             s.render_pipeline(rpipe_handle, p.depth);
             self.pass_rpipe = Some((rpipe_handle, p.depth));
         }
-        let r = p.raster;
+        // An emulated conservative draw clamps depth (its pixel shader clips).
+        let r = if self.cons_draw.is_some() { p.cons_raster() } else { p.raster };
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
         if self.pass_raster != Some(rkey) {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
@@ -2914,6 +2934,8 @@ fn smallest(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 /// The console's rectangle lists: three corners each, the fourth added by
 /// the pipeline's geometry program.
 const RECTANGLE_LIST: u32 = 17;
+/// D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.
+const TRIANGLE_LIST: u32 = 4;
 /// The most expanded-vertex scratch one indirect rectangle-list call with
 /// several records may take (one record is bounded by its vertex buffers).
 const RECT_INDIRECT_SCRATCH: u64 = 64 << 20;
@@ -3222,7 +3244,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             return;
         };
         if let Some(p) = r.bind_draw() {
-            match geometry {
+            match geometry.or(r.cons_geometry) {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
                     if !hide_wires(p) {
@@ -3270,7 +3292,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
         if let Some(p) = r.bind_draw() {
-            match geometry {
+            match geometry.or(r.cons_geometry) {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
                 Some(sizes) => {
@@ -3495,11 +3517,37 @@ fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
 }
 
 impl Recording {
+    /// `MACBOX_CONSERVATIVE_RASTER`: the conservative variants of mesh
+    /// pipeline `p` for the first viewport's size; `None` (the pipeline as
+    /// it is) when there are none.
+    fn conservative_variants(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<crate::pipeline::metal::ConsVariants> {
+        let vp = self.viewports.first()?;
+        let (w, h) = (vp[2].abs().round(), vp[3].abs().round());
+        if !(w >= 1.0 && h >= 1.0 && w <= 16384.0 && h <= 16384.0) {
+            return None;
+        }
+        p.conservative_variants(w as u32, h as u32)
+    }
+
     /// Repeats a just-emitted draw (`emit`) at [`conservative_offsets`]
     /// when pipeline `p` asked for conservative rasterization, then
     /// restores the viewports.
     fn conservative_repeat(&mut self, p: &crate::pipeline::metal::MetalPipeline, emit: impl Fn(&mut crate::metal::Stream)) {
+        // `MACBOX_CONSERVATIVE_RASTER`: the draw again with each other slice's
+        // variant (each draws its share of a group's triangles), then the
+        // last stays bound; no sub-pixel repeat.
+        if let Some(handles) = self.cons_draw.take() {
+            for &h in handles.iter().skip(1) {
+                self.current.stream.render_pipeline(h, p.depth);
+                emit(&mut self.current.stream);
+                self.pass_rpipe = Some((h, p.depth));
+            }
+            return;
+        }
         let offsets = conservative_offsets();
+        // A draw `MACBOX_CONSERVATIVE_RASTER` does not emulate (the switch off for the pipeline, its
+        // variants not made at this size, or past `CONS_SIZES` sizes) keeps the repeat, the scene
+        // (wire) pipeline's too: it draws other thin geometry as well.
         if !p.raster.conservative || offsets.is_empty() || self.viewports.is_empty() {
             return;
         }
@@ -5092,6 +5140,7 @@ impl Recording {
             _ => None,
         };
         let Some(p) = self.bind_draw() else { return true };
+        let geometry = if kind == 3 { geometry } else { geometry.or(self.cons_geometry) };
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {

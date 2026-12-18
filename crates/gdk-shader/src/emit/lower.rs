@@ -25,6 +25,7 @@ mod atomics;
 mod buffer;
 mod bvh;
 mod code_table;
+mod cons;
 mod pages;
 mod exchange;
 mod f64_cvt;
@@ -47,6 +48,7 @@ mod together;
 pub(crate) mod uav_order;
 mod wide;
 pub(crate) use mesh::{KeptOutputs, idle_clip, plan_merge};
+pub(crate) use cons::{CONS_INTERP_KEY, CONS_ROW_KEY, Emit, cons_elements, take_pixel_interps};
 pub(crate) use halves::Local as HalvesLocal;
 pub(crate) use mac::Mac;
 pub(crate) use exchange::wanted as exchanges_wanted;
@@ -677,6 +679,9 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: deferred exact output count emission (`Options::mesh_exact`).
     mesh_plan: Option<(super::meshexact::Plan, super::shader::Mesh)>,
+    /// Mesh (Mac, `Options::conservative`): the stash and epilogue of
+    /// conservative rasterization (`cons`).
+    cons: Option<Box<cons::ConsMesh>>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: Set<usize>,
     /// Group barriers before these instructions (index = length: at the
@@ -1038,6 +1043,15 @@ impl<'a> Lower<'a> {
             } else if x.native.stage == HwStage::Ms {
                 prune_signature(&mut s.outputs, keep);
                 mesh::merge_rows(&mut s.outputs, keep);
+            }
+            // Mac (`Options::conservative`): the triangle's corners, from the
+            // mesh program to the pixel shader.
+            if let Some((row, c)) = cons::cons_row(Some(keep)).zip(x.mac.conservative) {
+                match x.native.stage {
+                    HwStage::Ps => s.inputs.extend(cons::cons_elements(row, &c)),
+                    HwStage::Ms => s.outputs.extend(cons::cons_elements(row, &c)),
+                    _ => {}
+                }
             }
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
@@ -1406,6 +1420,7 @@ impl<'a> Lower<'a> {
             root_memory,
             flat: None,
             mesh_plan: None,
+            cons: None,
             no_barrier,
             split_barriers,
             half_outputs: half_outputs(&x.native.io),
@@ -2081,6 +2096,7 @@ impl<'a> Lower<'a> {
         self.s.m.fast_fp = self.x.mac.fast_fp;
         let p = self.x.p;
         self.soft_clip();
+        self.cons_pixel_test();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
@@ -2264,6 +2280,7 @@ impl<'a> Lower<'a> {
             self.level = self.cur;
             self.exit(b)?;
         }
+        self.cons_finish().map_err(|w| unsupported(0, w))?;
         self.finish_coalesced_read_misses();
         self.each_lane(|l| l.fill_phis())?;
         self.early_depth_flag();
@@ -11198,6 +11215,14 @@ impl<'a> Lower<'a> {
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
+        if mesh && self.cons.is_some() {
+            // Mac (`Options::conservative`): to the stash.
+            for (id, col, _, x) in ready {
+                self.cons_store(primitive, id, col, x)?;
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         for (id, col, suffix, x) in ready {
             let mut args = vec![
                 self.s.m.i32(id as u32),
@@ -11229,6 +11254,12 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let at = self.begin_guarded(guard);
+        if self.cons.is_some() {
+            // Mac (`Options::conservative`): to the stash.
+            self.cons_indices(x);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let c = self.cur;
         let z = self.s.m.i32(0);
         let culled = self.s.m.cmp(c, pred::SLT, x, z);
@@ -11352,7 +11383,13 @@ impl<'a> Lower<'a> {
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
                 self.mem_cache_note_ret(self.cur);
-                Term::Ret
+                if self.cons.is_some() {
+                    // Mac (`Options::conservative`): every thread draws in
+                    // the epilogue.
+                    Term::Br(self.cons_epilogue_block())
+                } else {
+                    Term::Ret
+                }
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -11398,7 +11435,8 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let term = if self.cons.is_some() { Term::Br(self.cons_epilogue_block()) } else { Term::Ret };
+        self.s.m.terminate(a, term);
         self.abort = Some(a);
         a
     }
