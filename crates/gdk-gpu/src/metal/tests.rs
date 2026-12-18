@@ -7146,3 +7146,76 @@ fn a_resized_and_repainted_window_still_shows_the_layer() {
         assert_eq!(grew, f64::from(client.right) > 480.0, "the layer kept its first size");
     }
 }
+
+/// `MACBOX_WIRE_OVERLAY`: a mesh program's draw replayed through its
+/// overlay variant at 96x96 over a 64x64 scene depth darkens an RGB9E5
+/// (`R32Uint`) output toward the overlay colour (0.03, the default) where
+/// the scene is behind it (reversed depth 0), and leaves it where the scene
+/// is in front (0.25).
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn the_wire_overlay_darkens_the_output_only_where_the_scene_is_behind() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "the_wire_overlay_darkens_the_output_only_where_the_scene_is_behind";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let first = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let pipeline = match m.wire_overlay_pipeline(&first, true, 3) {
+        Ok(h) => h,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("overlay pipeline: {e}"),
+    };
+    const IN: u32 = 64;
+    const OUT: u32 = 96;
+    let white = 256u32 | 256 << 9 | 256 << 18 | 16 << 27;
+    let unpack = |v: u32| (v & 511) as f32 * (((v >> 27) as f32) - 24.0).exp2();
+    for (scene, darkened) in [(0.0f32, true), (0.25, false)] {
+        let depth = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: IN.into(), height: IN.into(), usage: 1 | 4, storage: 2, ..Default::default() })
+            .expect("depth");
+        let dst = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::R32_UINT, width: OUT.into(), height: OUT.into(), usage: 1 | 2, storage: 0, ..Default::default() })
+            .expect("output");
+        let mut rows = vec![white; (OUT * OUT) as usize];
+        m.texture_region(dst.handle, true, (OUT, OUT), rows.as_mut_ptr().cast(), OUT as usize * 4);
+        let mut draw = Stream::default();
+        draw.draw_mesh([1, 1, 1], [1, 1, 1]);
+        let mut s = Stream::default();
+        let d = stream::Attachment { texture: depth.handle, load: 1, ..Default::default() };
+        s.pass(&[], Some((d, scene)), None, (IN, IN), 1, 1);
+        s.end_pass();
+        s.barrier();
+        let target = wire_overlay::Target {
+            dst_resource_id: dst.resource_id,
+            dst_format: format::mtl::R32_UINT,
+            depth_resource_id: depth.resource_id,
+            input: [IN, IN],
+            output: [OUT, OUT],
+            jitter: [0.0; 2],
+            reversed: true,
+            near: 0.1,
+        };
+        let viewports = [[0.0, 0.0, IN as f32, IN as f32, 0.0, 1.0]];
+        let items = [wire_overlay::Item { pipeline, raster: Default::default(), viewports: &viewports, draw: &draw }];
+        let draws = wire_overlay::record(&mut s, m, &target, &items).expect("recorded");
+        assert_eq!(draws, 4, "the default 2x2 sub-pixel draws");
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        m.texture_region(dst.handle, false, (OUT, OUT), rows.as_mut_ptr().cast(), OUT as usize * 4);
+        for (i, &v) in rows.iter().enumerate() {
+            if darkened {
+                assert!((unpack(v) - 0.03).abs() < 1e-3, "pixel {i}: {} with the scene behind", unpack(v));
+            } else {
+                assert_eq!(v, white, "pixel {i} with the scene in front");
+            }
+        }
+        for h in [depth.handle, dst.handle] {
+            m.release(h);
+        }
+    }
+    m.release(pipeline);
+}

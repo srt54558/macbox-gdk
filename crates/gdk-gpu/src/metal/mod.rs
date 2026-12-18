@@ -19,6 +19,7 @@ pub(crate) mod rt;
 mod rt_bench;
 pub(crate) mod stream;
 pub(crate) mod texture;
+pub(crate) mod wire_overlay;
 #[cfg(test)]
 mod tests;
 
@@ -647,6 +648,51 @@ impl Metal {
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");
         Ok(RenderPipeline { handle: a.handle, threads: a.threads })
+    }
+
+    /// `MACBOX_WIRE_OVERLAY=1`: a vertex (or, with `mesh`, a mesh) program
+    /// (a DXIL container) with the bridge's wire overlay fragment program
+    /// (graphics kind flag `0x100`): one `R16Float` target, additive
+    /// blending, no depth, no indirect command buffers.
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+        let one = 1; // MTLBlendFactorOne
+        let targets = RenderTargets {
+            colors: [format::mtl::R16_FLOAT, 0, 0, 0, 0, 0, 0, 0],
+            samples: 1,
+            topology,
+            blend: [blend_word(true, [one, one, 0], [one, one, 0], 15), 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let mut a = bridge::GraphicsArgs {
+            kind: (if mesh { 2 } else { 1 }) | 0x100,
+            first: first.as_ptr() as u64,
+            first_len: first.len() as u64,
+            geometry: 0,
+            geometry_len: 0,
+            fragment: 0,
+            fragment_len: 0,
+            colors: targets.colors,
+            depth: 0,
+            stencil: 0,
+            samples: 1,
+            alpha_to_coverage: 0,
+            topology: targets.topology,
+            blend: targets.blend,
+            inputs: 0,
+            input: [VertexInput::default(); 16],
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; `first` outlives the call.
+        unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        if a.ok == 0 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(a.handle)
     }
 
     /// A depth-stencil state.

@@ -252,6 +252,18 @@ pub(crate) struct MetalPipeline {
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
     rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
     rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+    /// `MACBOX_WIRE_OVERLAY=1`: the scene (wire) pipeline's first program,
+    /// for its overlay variant ([`MetalPipeline::wire_overlay`]).
+    overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
+    overlay: std::sync::OnceLock<Option<Handle>>,
+}
+
+/// The first program of a scene (wire) pipeline, rebuilt with the overlay's
+/// fragment program and coverage target (`crate::metal::wire_overlay`).
+struct OverlaySrc {
+    first: Vec<u8>,
+    mesh: bool,
+    topology: u64,
 }
 
 struct RectGsSource {
@@ -333,6 +345,55 @@ impl MetalPipeline {
         let _ = self.rect_gs.set(done);
         *guard = None;
         self.rect_gs.get().copied().flatten()
+    }
+}
+
+impl MetalPipeline {
+    /// `MACBOX_WIRE_OVERLAY=1`: this scene (wire) pipeline's first program
+    /// with the overlay's fragment program, drawing coverage into one
+    /// `R16Float` target with additive blending; made at its first use.
+    /// `None` when it has none (the draw stays in the G-buffer).
+    pub(crate) fn wire_overlay(&self) -> Option<Handle> {
+        if let Some(h) = self.overlay.get() {
+            return *h;
+        }
+        let mut guard = self.overlay_src.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = self.overlay.get() {
+            return *h;
+        }
+        let Some(src) = guard.take() else {
+            let _ = self.overlay.set(None);
+            return None;
+        };
+        let started = std::time::Instant::now();
+        let built = crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology));
+        let h = match built {
+            Some(Ok(h)) => {
+                tracing::warn!(
+                    first = %self.stages.first().map(|(s, _)| s.hash.to_string()).unwrap_or_default(),
+                    mesh = src.mesh,
+                    build_ms = started.elapsed().as_millis() as u64,
+                    "metal: wire overlay variant made (MACBOX_WIRE_OVERLAY)"
+                );
+                Some(h)
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "metal: wire overlay variant refused; its draws stay in the G-buffer");
+                None
+            }
+            None => None,
+        };
+        let _ = self.overlay.set(h);
+        h
+    }
+
+    /// Whether this pipeline may have a wire overlay variant (it has not
+    /// been refused yet).
+    pub(crate) fn has_wire_overlay(&self) -> bool {
+        match self.overlay.get() {
+            Some(h) => h.is_some(),
+            None => self.overlay_src.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        }
     }
 }
 
@@ -887,6 +948,8 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     rect_gs_src: std::sync::Mutex::new(None),
                     rect_gs: std::sync::OnceLock::new(),
+                    overlay_src: std::sync::Mutex::new(None),
+                    overlay: std::sync::OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -945,6 +1008,7 @@ impl MetalPipeline {
                 return refuse(2, "render pipeline", shaders);
             }
         };
+        let topology = targets.topology;
         let rect_gs_src = if !is_mesh
             && inputs.is_empty()
             && geometry.is_none()
@@ -980,6 +1044,11 @@ impl MetalPipeline {
                 writes_title_memory = true;
             }
         }
+        // `MACBOX_WIRE_OVERLAY=1`: a scene (wire) pipeline the overlay can
+        // replay (no geometry stage, no input layout) keeps its first program.
+        let scene = raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory;
+        let overlay_src = (scene && crate::metal::wire_overlay::on() && geometry.is_none() && inputs.is_empty())
+            .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology }));
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -992,7 +1061,7 @@ impl MetalPipeline {
             threads: pipeline.threads,
             depth,
             // UAV writes (atomics, counters) are not scene geometry.
-            raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
+            raster: Raster { scene, ..raster },
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
@@ -1001,6 +1070,8 @@ impl MetalPipeline {
             static_samplers,
             rect_gs_src: std::sync::Mutex::new(rect_gs_src),
             rect_gs: std::sync::OnceLock::new(),
+            overlay_src: std::sync::Mutex::new(overlay_src),
+            overlay: std::sync::OnceLock::new(),
         }))
     }
 }

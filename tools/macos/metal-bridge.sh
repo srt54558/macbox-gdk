@@ -6802,11 +6802,62 @@ static id<MTLRenderPipelineState> mtl4_build_render_pipeline(int archive_kind, c
 }
 #endif
 
+// `MACBOX_WIRE_OVERLAY=1` (crates/gdk-gpu/src/metal/wire_overlay.rs):
+// graphics kind flag 0x100 builds the title's vertex or mesh program with
+// this fragment program instead of the title's. It tests the scene depth
+// (the nearest of the 4 texels around the pixel, at `(position - offset) *
+// scale`; reversed when flags bit 0, else forward with k an absolute
+// bias) and writes a coverage weight, faded with view distance near / z
+// when fade > 0. Its arguments are the fragment root arguments (buffer 2).
+static const char *WIRE_OVERLAY_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct WireIn { float4 pos [[position]]; };\n"
+    "struct WireArgs { depth2d<float, access::read> depth; float2 scale; float2 offset;\n"
+    "    float k; float near_z; float fade; float weight; uint flags; uint pad; };\n"
+    "fragment half4 macbox_wire_overlay(WireIn in [[stage_in]], constant WireArgs &a [[buffer(2)]]) {\n"
+    "    bool rev = (a.flags & 1u) != 0u;\n"
+    "    float2 ip = (in.pos.xy - a.offset) * a.scale - 0.5f;\n"
+    "    int2 base = int2(floor(ip));\n"
+    "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
+    "    float nearest = rev ? 0.0f : 1.0f;\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "        uint2 t = uint2(clamp(base + int2(i & 1, i >> 1), int2(0), hi));\n"
+    "        float d = a.depth.read(t);\n"
+    "        nearest = rev ? max(nearest, d) : min(nearest, d);\n"
+    "    }\n"
+    "    float z = in.pos.z;\n"
+    "    if (rev ? (z * a.k < nearest) : (z > nearest + a.k)) discard_fragment();\n"
+    "    float w = a.weight;\n"
+    "    if (a.fade > 0.0f && z > 0.0f) w *= saturate((a.fade - a.near_z / z) / (0.5f * a.fade));\n"
+    "    return half4(half(w), 0.0h, 0.0h, 0.0h);\n"
+    "}\n";
+
+static id<MTLFunction> wire_overlay_fragment(char *err, size_t errlen)
+{
+    static id<MTLFunction> fn;
+    static dispatch_once_t once;
+    static char why[200];
+    dispatch_once(&once, ^{
+        MTLCompileOptions *o = [MTLCompileOptions new];
+        o.languageVersion = MTLLanguageVersion3_1;
+        NSError *e = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_OVERLAY_SOURCE) options:o error:&e];
+        fn = lib ? [lib newFunctionWithName:@"macbox_wire_overlay"] : nil;
+        if (!fn) snprintf(why, sizeof(why), "wire overlay fragment: %s", e.localizedDescription.UTF8String ?: "no function");
+    });
+    if (!fn) snprintf(err, errlen, "%s", why);
+    return fn;
+}
+
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
     @autoreleasepool {
         u64 t = now_ns();
+        // Kind flag 0x100: the wire overlay variant (no archives, no ICBs).
+        int overlay = (a->kind & 0x100) != 0;
+        a->kind &= 0xff;
         NSString *json = nil;
         long vertex_output = 0;
         struct converted_fn first_fn = {0}, geom_fn = {0}, frag_fn = {0};
@@ -6825,10 +6876,11 @@ static NTSTATUS make_graphics(void *p)
             u64 factor = a->blend[0] >> factors_at[i] & 31;
             dual |= factor >= 15 && factor <= 18;
         }
-        id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
+        id<MTLFunction> fragment = overlay ? (first ? wire_overlay_fragment(a->err, sizeof(a->err)) : nil)
+            : first && (a->kind != 3 || geometry) && a->fragment
             ? convert_as_ex(a->fragment, a->fragment_len, FRAGMENT_PLAIN, NULL, dual, a->err, sizeof(a->err), NULL, &frag_fn) : nil;
         a->convert_us = (now_ns() - t) / 1000;
-        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) return 0;
+        if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment) || (overlay && (!fragment || a->kind == 3))) return 0;
             t = now_ns();
             NSError *error = nil;
             id descriptor = nil;
@@ -6881,7 +6933,7 @@ static NTSTATUS make_graphics(void *p)
                     }
                 }
 #if MACBOX_HAVE_MTL4
-                if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_RENDER][0]) {
+                if (!overlay && mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_RENDER][0]) {
                     if (@available(macOS 26.0, *)) {
                         MTL4RenderPipelineDescriptor *d4 = [MTL4RenderPipelineDescriptor new];
                         d4.vertexFunctionDescriptor = mtl4_fn_desc(&first_fn);
@@ -6915,7 +6967,7 @@ static NTSTATUS make_graphics(void *p)
                 d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
                 if (vdesc) d.vertexDescriptor = vdesc;
                 if (!pipeline) {
-                    if (!mtl4_compiler_active && use_binary_archive(ARCHIVE_KIND_RENDER)) {
+                    if (!overlay && !mtl4_compiler_active && use_binary_archive(ARCHIVE_KIND_RENDER)) {
                         d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_RENDER];
                         pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     }
@@ -6928,7 +6980,7 @@ static NTSTATUS make_graphics(void *p)
                         // no color targets, or all color write masks 0) stay out of the archive;
                         // they compile fast on demand.
                         int has_color = 0;
-                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = !overlay;
                         if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
                             if (!prebuild_archive_add(ARCHIVE_KIND_RENDER, "render",
                                 ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
@@ -6958,7 +7010,7 @@ static NTSTATUS make_graphics(void *p)
                 u64 mx = a->threads[0], my = a->threads[1] ? a->threads[1] : 1, mz = a->threads[2] ? a->threads[2] : 1;
                 u64 threads = mx * my * mz;
 #if MACBOX_HAVE_MTL4
-                if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_MESH][0]) {
+                if (!overlay && mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_MESH][0]) {
                     if (@available(macOS 26.0, *)) {
                         MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
                         d4.meshFunctionDescriptor = mtl4_fn_desc(&first_fn);
@@ -6986,7 +7038,7 @@ static NTSTATUS make_graphics(void *p)
                 MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
                 descriptor = d;
                 d.meshFunction = first;
-                d.supportIndirectCommandBuffers = mesh_icb_pipeline() != nil;
+                d.supportIndirectCommandBuffers = !overlay && mesh_icb_pipeline() != nil;
                 d.fragmentFunction = fragment;
                 targets(d.colorAttachments);
                 d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
@@ -6999,7 +7051,7 @@ static NTSTATUS make_graphics(void *p)
                     apply_mesh_req_tpg(d, mx, my, mz);
                 }
                 if (!pipeline) {
-                    if (!mtl4_compiler_active && use_binary_archive(ARCHIVE_KIND_MESH)) {
+                    if (!overlay && !mtl4_compiler_active && use_binary_archive(ARCHIVE_KIND_MESH)) {
                         d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_MESH];
                         pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     }
@@ -7009,7 +7061,7 @@ static NTSTATUS make_graphics(void *p)
                         if (!mtl4_compiler_active && use_binary_archive(ARCHIVE_KIND_MESH)) atomic_fetch_add(&archive_misses, 1);
                         d.binaryArchives = nil;
                         int has_color = 0;
-                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = !overlay;
                         if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
                             if (!prebuild_archive_add(ARCHIVE_KIND_MESH, "mesh",
                                 ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
@@ -7091,7 +7143,7 @@ static NTSTATUS make_graphics(void *p)
                         if (!mtl4_compiler_active && use_binary_archive(ARCHIVE_KIND_GEOM)) atomic_fetch_add(&archive_misses, 1);
                         d.binaryArchives = nil;
                         int has_color = 0;
-                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = !overlay;
                         if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
                             if (!prebuild_archive_add(ARCHIVE_KIND_GEOM, "geom",
                                 ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
