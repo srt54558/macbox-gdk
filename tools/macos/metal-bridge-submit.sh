@@ -89,7 +89,7 @@ static NTSTATUS submit(void *p)
         u64 sub_enter_ns = stats_enabled() ? now_ns() : 0;
         pthread_mutex_lock(&submit_lock);
         int locked = 1;
-        if (gpu_dead()) {
+        if (gpu_dead() || hang_stopped()) {
             u64 dser = ++last_serial;
             last_direct_serial = dser;
             mark_serial_done(dser);
@@ -100,6 +100,15 @@ static NTSTATUS submit(void *p)
         }
         u64 sub_locked_ns = sub_enter_ns ? now_ns() : 0;
         int err_info = error_info_level();
+        // MACBOX_METAL_HANG_WATCH: what this stream encodes, left in its command
+        // buffer's slot (`hang_cur`, looked up again after each new command buffer).
+        int hang_on = hang_watch_on();
+        struct hang_rec *hang_cur = NULL;
+#define HANG_REC() (hang_cur ? hang_cur : (hang_cur = hang_rec_of(commands)))
+#define HANG_RESET() do { hang_cur = NULL; } while (0)
+#define HANG_ENC() do { if (__builtin_expect(hang_on, 0)) { struct hang_rec *_hr = HANG_REC(); if (_hr) _hr->encs++; } } while (0)
+#define HANG_MARK_IN(b) do { if (__builtin_expect(hang_on, 0)) hang_mark((b), HANG_REC()); } while (0)
+#define HANG_MARK_AFTER(f) do { if (__builtin_expect(hang_on, 0)) hang_mark_after(commands, HANG_REC(), (f)); } while (0)
         int use_compute = async_compute_on && compute_queue && compute_event && compute_order_event && ((a->flags & 1) != 0);
         u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
         int sub_cb_committed = 0, gprof_handed_off = 0;
@@ -372,7 +381,7 @@ static NTSTATUS submit(void *p)
         struct metal_barrier_batch rbar_clean = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); render_used_tlab = 0; cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; HANG_MARK_AFTER(fence); rbar_clean.count = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
 #define FLUSH_TYPED_READ_INVAL(hdr) do { \
             if (__builtin_expect(typed_read_inval_pending, 0) && compute \
                 && (!((hdr) & K_DISPATCH_HAS_WRITE_MASK) || ((hdr) & K_DISPATCH_READ_TYPED))) { \
@@ -383,8 +392,8 @@ static NTSTATUS submit(void *p)
                 buf_wrote_since_tex_bar = 0; \
             } \
         } while (0)
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
-#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
+#define END_BLIT if (blit) { HANG_MARK_IN(blit); [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
+#define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; HANG_MARK_AFTER(rfence); render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -401,7 +410,7 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            if (cb_fence_armed) [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
+            if (cb_fence_armed) [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; HANG_ENC(); \
             if (__builtin_expect(err_info > 0, 0)) compute.label = [NSString stringWithFormat:@"compute#%llu", (unsigned long long)st_cenc]; \
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
@@ -429,7 +438,7 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
-            if (cb_fence_armed) [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
+            if (cb_fence_armed) [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; HANG_ENC(); \
             if (__builtin_expect(err_info > 0, 0)) blit.label = [NSString stringWithFormat:@"blit#%llu", (unsigned long long)st_benc]; }
 #define FLUSH_RESIDENCY() do { commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns); } while (0)
 #define FLUSH_PRE_MFX() do { \
@@ -473,6 +482,7 @@ static NTSTATUS submit(void *p)
                 st_extra_cbs++; \
             } \
             commands = nil; \
+            HANG_RESET(); \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
             cb_fence_armed = 0; \
@@ -494,6 +504,7 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define START_POST_MFX_CB() do { \
             commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:post-mfx", (unsigned long long)(last_serial + 1)] : nil); \
+            HANG_RESET(); \
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
@@ -709,6 +720,7 @@ static NTSTATUS submit(void *p)
                         // and the fences the committed encoders updated still order the
                         // next encoder's work after theirs.
                         commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
+                        HANG_RESET();
                         cb_encoded = 0;
                         cb_wrote_buf_since_cut = 0;
                         cb_fence_armed = 1;
@@ -755,6 +767,7 @@ static NTSTATUS submit(void *p)
                             cur_ctlab = 0;
                         }
                         fn_c_idisp(compute, sel_c_idisp, OBJ(o[1]), (NSUInteger)o[2], MTLSizeMake(o[13], o[14], o[15]));
+                        if (__builtin_expect(hang_on, 0)) hang_note_indirect(HANG_REC(), o[8], OBJ(o[1]), o[2], o[13], o[14], o[15]);
                         GPROF_TAG(1);
                         GPROF_CPIPE(o[8]);
                         GPROF_DISP(1);
@@ -896,6 +909,7 @@ static NTSTATUS submit(void *p)
                     MTLSize tg = MTLSizeMake(o[13], o[14], o[15]);
                     for (u64 r = 0; r < records; r++)
                         fn_c_idisp(compute, sel_c_idisp, scratch, (NSUInteger)(off + clamp_record_bytes(2) * r), tg);
+                    if (__builtin_expect(hang_on, 0)) hang_note_clamped(HANG_REC(), o[8], scratch, off, records, o[13], o[14], o[15]);
                     GPROF_TAG(1);
                     GPROF_CPIPE(o[8]);
                     GPROF_DISP(records);
@@ -1069,6 +1083,7 @@ static NTSTATUS submit(void *p)
                     cur_ctlab = 0;
                 }
                 fn_c_disp(compute, sel_c_disp, MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
+                if (__builtin_expect(hang_on, 0)) hang_note_dispatch(HANG_REC(), o[0], o[5], o[6], o[7], o[8], o[9], o[10]);
                 GPROF_TAG(1);
                 GPROF_CPIPE(o[0]);
                 GPROF_DISP(1);
@@ -1801,6 +1816,8 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                HANG_ENC();
+                if (__builtin_expect(hang_on, 0)) hang_note_pass(HANG_REC(), o[48], o[49]);
                 if (__builtin_expect(err_info > 0, 0)) {
                     render.label = [NSString stringWithFormat:@"render#%llu(%llux%llu%s)",
                                     (unsigned long long)(st_renc + 1), (unsigned long long)o[48],
@@ -3502,6 +3519,7 @@ static NTSTATUS submit(void *p)
                 }
                 id<MTLRenderCommandEncoder> renc = [commands renderCommandEncoderWithDescriptor:rpd];
                 if (!renc) { ok = 0; break; }
+                HANG_ENC();
                 if (__builtin_expect(err_info > 0, 0)) {
                     renc.label = [NSString stringWithFormat:@"resolve#%llu(%lux%lu)",
                                   (unsigned long long)(st_renc + 1), (unsigned long)sw, (unsigned long)sh];
@@ -3510,6 +3528,7 @@ static NTSTATUS submit(void *p)
                 if (rfence_armed) [renc waitForFence:rfence beforeStages:ALL_RENDER];
                 [renc updateFence:fence afterStages:ALL_RENDER];
                 [renc endEncoding];
+                HANG_MARK_AFTER(fence);
                 cb_fence_armed = 1;
                 rfence_armed = 0;
                 render_barrier_pending = 0;
@@ -3566,6 +3585,11 @@ static NTSTATUS submit(void *p)
 #undef GPROF_TAG
 #undef RESET_COMPUTE_CACHE
 #undef RESET_RENDER_CACHE
+#undef HANG_REC
+#undef HANG_RESET
+#undef HANG_ENC
+#undef HANG_MARK_IN
+#undef HANG_MARK_AFTER
 #undef END_COMPUTE
 #undef FLUSH_TYPED_READ_INVAL
 #undef END_BLIT

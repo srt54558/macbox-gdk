@@ -1151,16 +1151,42 @@ static int error_info_level(void)
     return v;
 }
 
+// MACBOX_METAL_HANG_WATCH=<seconds> (default off): reports a command buffer
+// the GPU has not finished that long after its commit, which no Metal error
+// names (see "Hang watch" below). MACBOX_METAL_HANG_WATCH_MARKS=0 leaves out
+// the per-encoder progress marks; MACBOX_METAL_HANG_WATCH_STOP=1 drops the
+// submissions after a report, so the GPU's queue stops growing behind the
+// command buffer that hangs (the title then runs on with nothing drawn).
+static double hang_watch_secs(void)
+{
+    static _Atomic int parsed;
+    static double secs;
+    if (!atomic_load_explicit(&parsed, memory_order_acquire)) {
+        const char *e = getenv("MACBOX_METAL_HANG_WATCH");
+        double v = (e && e[0]) ? atof(e) : 0.0;
+        secs = v > 0.0 ? (v < 0.01 ? 0.01 : v) : 0.0;
+        atomic_store_explicit(&parsed, 1, memory_order_release);
+    }
+    return secs;
+}
+static inline int hang_watch_on(void) { return hang_watch_secs() > 0.0; }
+static _Atomic int hang_stop;
+static inline int hang_stopped(void) { return atomic_load_explicit(&hang_stop, memory_order_acquire); }
+static void hang_note_cb(id<MTLCommandBuffer> cb, NSString *label);
+
 static id<MTLCommandBuffer> new_command_buffer(id<MTLCommandQueue> q, int retained, NSString *label)
 {
+    id<MTLCommandBuffer> cb;
     if (!error_info_level()) {
-        return retained ? [q commandBuffer] : [q commandBufferWithUnretainedReferences];
+        cb = retained ? [q commandBuffer] : [q commandBufferWithUnretainedReferences];
+    } else {
+        MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new];
+        d.retainedReferences = retained ? YES : NO;
+        d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+        cb = [q commandBufferWithDescriptor:d];
+        if (cb && label) cb.label = label;
     }
-    MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new];
-    d.retainedReferences = retained ? YES : NO;
-    d.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
-    id<MTLCommandBuffer> cb = [q commandBufferWithDescriptor:d];
-    if (cb && label) cb.label = label;
+    if (cb && hang_watch_on()) hang_note_cb(cb, label);
     return cb;
 }
 
@@ -6524,7 +6550,7 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
-        if (stats_enabled() >= 2 || error_info_level() > 0) {
+        if (stats_enabled() >= 2 || error_info_level() > 0 || hang_watch_on()) {
             gprof_note_cpipe(a->handle, (const uint8_t *)(uintptr_t)a->dxil, a->len,
                              a->threads_x, a->threads_y, a->threads_z);
         }
@@ -8473,6 +8499,448 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
                 serial, (long)e.code, e.localizedDescription.UTF8String ?: "?");
     }
     log_encoder_infos(e);
+}
+
+// Hang watch (MACBOX_METAL_HANG_WATCH, off by default). A command buffer the
+// GPU never finishes ends in no Metal error the process lives to see, so
+// nothing names the work it hangs on. With the watch on, every command
+// buffer `new_command_buffer` makes takes a slot until its completion
+// handler runs, and `submit` leaves in the slot what it encoded: the
+// encoders in order, the title's dispatches in each (pipeline, groups, where
+// an indirect dispatch reads its arguments) and, after each encoder, a blit
+// that waits for the encoder's fence and sets the encoder's cell in
+// `hang_prog` (a mark: the GPU got past this encoder). A watcher thread looks
+// at the slots a few times a second; once one has been committed for the
+// limit and is not done it prints, once: the command buffers in flight, the
+// encoders of the oldest ones that have no mark, their dispatches with the
+// indirect arguments as memory holds them now, and every dispatch in them
+// whose group counts are past what the indirect clamp allows. The same
+// lines again, short, 2, 5, 10 and 20 s later show whether the GPU moves.
+// A command buffer reported, or slow, says so when it does finish.
+//
+// Only the Metal 3 `submit` path leaves encoders and marks; a command buffer
+// from elsewhere is listed with its status alone.
+enum { HANG_CBS = 64, HANG_ENCS = 4096, HANG_CRUMBS = 8192 };
+struct hang_crumb {
+    uint32_t enc;        // its encoder in the command buffer, from 1
+    uint8_t kind;        // 'd' dispatch, 'i' indirect dispatch on the title's arguments,
+                         // 'c' indirect dispatches on clamped arguments, 'r' render pass
+    uint8_t buf_kind;    // 'i': 'W' a wrap of title memory, 'L' an on-demand section, '-' another buffer
+    uint8_t seen;        // 'i': `a` is the arguments read when encoded
+    uint8_t pad;
+    u64 pipe;
+    uint32_t a[3];       // 'd': groups; 'i': arguments when encoded; 'c': records; 'r': width, height
+    uint32_t t[3];       // threads a group
+    u64 at;              // 'i', 'c': the arguments' CPU address (0: none)
+    u64 buf_off, buf_len;
+};
+struct hang_rec {
+    u64 id;              // in the order made, from 1
+    double created, committed_seen;
+    int used, reported;
+    uint32_t encs, n, lost;
+    struct hang_crumb *crumbs;
+    char label[56];
+};
+static struct hang_rec hang_recs[HANG_CBS];
+static __strong id<MTLCommandBuffer> hang_cbs[HANG_CBS];
+static os_unfair_lock hang_lock = OS_UNFAIR_LOCK_INIT;
+static u64 hang_next_id;
+static _Atomic u64 hang_untracked;
+static id<MTLBuffer> hang_prog;
+static int hang_marks, hang_stop_mode;
+// MACBOX_METAL_HANG_WATCH_SELFTEST=<n>: prints what the first n finished
+// command buffers with a title dispatch left in their slots, as a report would.
+static int hang_selftest;
+
+static uint32_t *hang_cells(int slot)
+{
+    return hang_prog ? (uint32_t *)hang_prog.contents + (size_t)slot * HANG_ENCS : NULL;
+}
+
+// Reads memory that may be gone by now (a title buffer released since).
+static int hang_peek(u64 at, void *out, size_t n)
+{
+    if (!at) return 0;
+    mach_vm_size_t got = 0;
+    return mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)at, (mach_vm_size_t)n,
+                                  (mach_vm_address_t)(uintptr_t)out, &got) == KERN_SUCCESS
+        && got == n;
+}
+
+static const char *hang_status_name(MTLCommandBufferStatus s)
+{
+    switch (s) {
+    case MTLCommandBufferStatusNotEnqueued: return "not enqueued";
+    case MTLCommandBufferStatusEnqueued: return "enqueued";
+    case MTLCommandBufferStatusCommitted: return "committed";
+    case MTLCommandBufferStatusScheduled: return "scheduled";
+    case MTLCommandBufferStatusCompleted: return "completed";
+    case MTLCommandBufferStatusError: return "error";
+    }
+    return "?";
+}
+
+static void hang_print_crumb(const struct hang_crumb *c, const char *state);
+
+static void hang_done(int slot, u64 seq, id<MTLCommandBuffer> done)
+{
+    double now = CACurrentMediaTime(), seen = 0;
+    int reported = 0;
+    char label[56] = "";
+    os_unfair_lock_lock(&hang_lock);
+    struct hang_rec *r = &hang_recs[slot];
+    if (r->used && r->id == seq) {
+        reported = r->reported;
+        seen = r->committed_seen;
+        memcpy(label, r->label, sizeof(label));
+        if (hang_selftest > 0) {
+            uint32_t first = r->n;
+            for (uint32_t c = 0; c < r->n; c++) {
+                if (r->crumbs[c].kind != 'r') { first = c; break; }
+            }
+            if (first < r->n) {
+                hang_selftest--;
+                const uint32_t *cells = hang_cells(slot);
+                fprintf(stderr, "macbox_metal: hang watch: self-test, #%llu finished with %u encoders, %u dispatches and passes noted:\n",
+                        (unsigned long long)seq, r->encs, r->n);
+                for (uint32_t c = first; c < r->n && c < first + 12; c++) {
+                    const struct hang_crumb *cr = &r->crumbs[c];
+                    hang_print_crumb(cr, !cells || cr->enc >= HANG_ENCS ? "" : cells[cr->enc] ? " (marked)" : " (no mark)");
+                }
+            }
+        }
+        r->used = 0;
+        hang_cbs[slot] = nil;
+    }
+    os_unfair_lock_unlock(&hang_lock);
+    double limit = hang_watch_secs();
+    // No start time: it ran nothing on the GPU, and the end alone is no duration.
+    double gpu = done.GPUStartTime > 0 ? done.GPUEndTime - done.GPUStartTime : 0.0;
+    if (!reported && gpu <= limit / 2 && !(seen > 0 && now - seen > limit / 2)) return;
+    static _Atomic u64 said;
+    if (atomic_fetch_add(&said, 1) >= 64) return;
+    NSError *e = done.error;
+    fprintf(stderr, "macbox_metal: hang watch: #%llu%s%s%s finished: %s, on the GPU %.2fs, scheduled to done %.2fs, seen in flight %.2fs%s%s\n",
+            (unsigned long long)seq, label[0] ? " \"" : "", label, label[0] ? "\"" : "",
+            hang_status_name(done.status), gpu, done.kernelEndTime - done.kernelStartTime,
+            seen > 0 ? now - seen : 0.0, e ? ", error: " : "", e ? (e.localizedDescription.UTF8String ?: "?") : "");
+}
+
+static void *hang_watch_thread(void *unused);
+
+static void hang_note_cb(id<MTLCommandBuffer> cb, NSString *label)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *m = getenv("MACBOX_METAL_HANG_WATCH_MARKS");
+        const char *s = getenv("MACBOX_METAL_HANG_WATCH_STOP");
+        hang_marks = !(m && m[0] == '0');
+        hang_stop_mode = s && s[0] == '1';
+        const char *st = getenv("MACBOX_METAL_HANG_WATCH_SELFTEST");
+        hang_selftest = (st && st[0]) ? atoi(st) : 0;
+        if (hang_marks) {
+            hang_prog = [device newBufferWithLength:(NSUInteger)HANG_CBS * HANG_ENCS * 4
+                                            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+            if (hang_prog) {
+                memset(hang_prog.contents, 0, hang_prog.length);
+                make_resident(hang_prog);
+            } else {
+                hang_marks = 0;
+            }
+        }
+        pthread_t t;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        int started = pthread_create(&t, &attr, hang_watch_thread, NULL) == 0;
+        pthread_attr_destroy(&attr);
+        fprintf(stderr, "macbox_metal: hang watch %s: a command buffer in flight %.2fs is reported (marks=%d, stop=%d)\n",
+                started ? "on" : "could not start", hang_watch_secs(), hang_marks, hang_stop_mode);
+    });
+    double now = CACurrentMediaTime();
+    int slot = -1;
+    u64 seq = 0;
+    os_unfair_lock_lock(&hang_lock);
+    for (int i = 0; i < HANG_CBS; i++) {
+        struct hang_rec *r = &hang_recs[i];
+        if (r->used) {
+            // Made, then dropped without a commit: no completion frees it.
+            if (now - r->created < 60.0 || hang_cbs[i].status != MTLCommandBufferStatusNotEnqueued) continue;
+            r->used = 0;
+            hang_cbs[i] = nil;
+        }
+        slot = i;
+        break;
+    }
+    if (slot >= 0) {
+        struct hang_rec *r = &hang_recs[slot];
+        struct hang_crumb *keep = r->crumbs;
+        memset(r, 0, sizeof(*r));
+        r->crumbs = keep;
+        r->id = seq = ++hang_next_id;
+        r->created = now;
+        r->used = 1;
+        if (label.length) strlcpy(r->label, label.UTF8String, sizeof(r->label));
+        hang_cbs[slot] = cb;
+        uint32_t *cells = hang_cells(slot);
+        if (cells) memset(cells, 0, HANG_ENCS * 4);
+    }
+    os_unfair_lock_unlock(&hang_lock);
+    if (slot < 0) {
+        atomic_fetch_add(&hang_untracked, 1);
+        return;
+    }
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { hang_done(slot, seq, done); }];
+}
+
+// The slot of a command buffer being encoded (none: the slots ran out).
+static struct hang_rec *hang_rec_of(id<MTLCommandBuffer> cb)
+{
+    if (!cb) return NULL;
+    struct hang_rec *r = NULL;
+    os_unfair_lock_lock(&hang_lock);
+    for (int i = 0; i < HANG_CBS; i++) {
+        if (hang_recs[i].used && hang_cbs[i] == cb) { r = &hang_recs[i]; break; }
+    }
+    os_unfair_lock_unlock(&hang_lock);
+    return r;
+}
+
+// Until its commit a slot's encoders and crumbs are the encoding thread's
+// alone: the watcher reads them only of command buffers committed.
+static struct hang_crumb *hang_crumb_new(struct hang_rec *r, uint8_t kind, u64 pipe)
+{
+    if (!r) return NULL;
+    if (!r->crumbs) r->crumbs = calloc(HANG_CRUMBS, sizeof(struct hang_crumb));
+    if (!r->crumbs || r->n >= HANG_CRUMBS) { r->lost++; return NULL; }
+    struct hang_crumb *c = &r->crumbs[r->n];
+    memset(c, 0, sizeof(*c));
+    c->enc = r->encs;
+    c->kind = kind;
+    c->buf_kind = '-';
+    c->pipe = pipe;
+    r->n++;
+    return c;
+}
+
+static void hang_note_dispatch(struct hang_rec *r, u64 pipe, u64 g0, u64 g1, u64 g2, u64 t0, u64 t1, u64 t2)
+{
+    struct hang_crumb *c = hang_crumb_new(r, 'd', pipe);
+    if (!c) return;
+    c->a[0] = (uint32_t)g0; c->a[1] = (uint32_t)g1; c->a[2] = (uint32_t)g2;
+    c->t[0] = (uint32_t)t0; c->t[1] = (uint32_t)t1; c->t[2] = (uint32_t)t2;
+}
+
+static void hang_note_indirect(struct hang_rec *r, u64 pipe, id<MTLBuffer> buf, u64 off, u64 t0, u64 t1, u64 t2)
+{
+    struct hang_crumb *c = hang_crumb_new(r, 'i', pipe);
+    if (!c) return;
+    c->t[0] = (uint32_t)t0; c->t[1] = (uint32_t)t1; c->t[2] = (uint32_t)t2;
+    c->buf_off = off;
+    c->buf_len = buf.length;
+    NSString *l = buf.label;
+    c->buf_kind = l == WRAP_LABEL ? 'W' : l == ON_DEMAND_LABEL ? 'L' : '-';
+    void *p = buf.contents;
+    c->at = p ? (u64)(uintptr_t)p + off : 0;
+    c->seen = hang_peek(c->at, c->a, sizeof(c->a)) ? 1 : 0;
+}
+
+static void hang_note_clamped(struct hang_rec *r, u64 pipe, id<MTLBuffer> scratch, u64 off, u64 records, u64 t0, u64 t1, u64 t2)
+{
+    struct hang_crumb *c = hang_crumb_new(r, 'c', pipe);
+    if (!c) return;
+    c->a[0] = (uint32_t)records;
+    c->t[0] = (uint32_t)t0; c->t[1] = (uint32_t)t1; c->t[2] = (uint32_t)t2;
+    void *p = scratch.contents;
+    c->at = p ? (u64)(uintptr_t)p + off : 0;
+}
+
+static void hang_note_pass(struct hang_rec *r, u64 w, u64 h)
+{
+    struct hang_crumb *c = hang_crumb_new(r, 'r', 0);
+    if (!c) return;
+    c->a[0] = (uint32_t)w; c->a[1] = (uint32_t)h;
+}
+
+// The mark of the encoder `r` counted last, in a blit encoder ordered after it.
+static void hang_mark(id<MTLBlitCommandEncoder> b, struct hang_rec *r)
+{
+    if (!b || !r || !hang_marks || r->encs == 0 || r->encs >= HANG_ENCS) return;
+    NSUInteger at = ((NSUInteger)(r - hang_recs) * HANG_ENCS + r->encs) * 4;
+    [b fillBuffer:hang_prog range:NSMakeRange(at, 4) value:1];
+}
+
+// The same after an encoder that is no blit: a blit of its own waiting for
+// the fence `f` that encoder updated. It updates no fence: nothing waits for it.
+static void hang_mark_after(id<MTLCommandBuffer> cb, struct hang_rec *r, id<MTLFence> f)
+{
+    if (!cb || !r || !hang_marks || r->encs == 0 || r->encs >= HANG_ENCS) return;
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    if (!b) return;
+    if (error_info_level() > 0) b.label = @"hang-mark";
+    [b waitForFence:f];
+    hang_mark(b, r);
+    [b endEncoding];
+}
+
+// Groups past the indirect clamp's rules (65,535 a dimension, 2^20 a dispatch).
+static int hang_large(const uint32_t g[3])
+{
+    return g[0] > 65535 || g[1] > 65535 || g[2] > 65535 || (u64)g[0] * g[1] * g[2] > (1ull << 20);
+}
+
+static void hang_print_crumb(const struct hang_crumb *c, const char *state)
+{
+    if (c->kind == 'r') {
+        fprintf(stderr, "macbox_metal: hang watch:     enc %u%s: render pass %ux%u\n", c->enc, state, c->a[0], c->a[1]);
+        return;
+    }
+    if (c->kind == 'd') {
+        fprintf(stderr, "macbox_metal: hang watch:     enc %u%s: %s groups %ux%ux%u threads %ux%ux%u%s\n",
+                c->enc, state, cpipe_debug_label(c->pipe, "disp").UTF8String,
+                c->a[0], c->a[1], c->a[2], c->t[0], c->t[1], c->t[2], hang_large(c->a) ? "  <-- large" : "");
+        return;
+    }
+    uint32_t now[3] = {0, 0, 0};
+    int got = hang_peek(c->at, now, sizeof(now));
+    if (c->kind == 'c') {
+        fprintf(stderr, "macbox_metal: hang watch:     enc %u%s: %s %u clamped record(s)",
+                c->enc, state, cpipe_debug_label(c->pipe, "clamp").UTF8String, c->a[0]);
+        if (got) fprintf(stderr, ", the first now %ux%ux%u", now[0], now[1], now[2]);
+        fprintf(stderr, " threads %ux%ux%u%s\n", c->t[0], c->t[1], c->t[2], got && hang_large(now) ? "  <-- large" : "");
+        return;
+    }
+    const char *where = c->buf_kind == 'W' ? "title memory" : c->buf_kind == 'L' ? "an on-demand section" : "a buffer";
+    fprintf(stderr, "macbox_metal: hang watch:     enc %u%s: %s groups", c->enc, state, cpipe_debug_label(c->pipe, "ind").UTF8String);
+    if (got) fprintf(stderr, " now %ux%ux%u", now[0], now[1], now[2]);
+    else fprintf(stderr, " now unreadable");
+    if (c->seen) fprintf(stderr, " (%ux%ux%u when encoded)", c->a[0], c->a[1], c->a[2]);
+    fprintf(stderr, " threads %ux%ux%u, read from %s at +0x%llx of 0x%llx%s\n",
+            c->t[0], c->t[1], c->t[2], where, (unsigned long long)c->buf_off, (unsigned long long)c->buf_len,
+            (got && hang_large(now)) || (c->seen && hang_large(c->a)) ? "  <-- large" : "");
+}
+
+static int hang_crumb_is_large(const struct hang_crumb *c)
+{
+    if (c->kind == 'd') return hang_large(c->a);
+    if (c->kind != 'i' && c->kind != 'c') return 0;
+    uint32_t now[3];
+    if (hang_peek(c->at, now, sizeof(now)) && hang_large(now)) return 1;
+    return c->kind == 'i' && c->seen && hang_large(c->a);
+}
+
+// With `hang_lock` held. `full`: the first report, with the encoders.
+static void hang_report(double now, double since, int full)
+{
+    int order[HANG_CBS], n = 0;
+    for (int i = 0; i < HANG_CBS; i++) {
+        if (!hang_recs[i].used) continue;
+        MTLCommandBufferStatus st = hang_cbs[i].status;
+        if (st != MTLCommandBufferStatusCommitted && st != MTLCommandBufferStatusScheduled) continue;
+        int j = n++;
+        for (; j > 0 && hang_recs[order[j - 1]].id > hang_recs[i].id; j--) order[j] = order[j - 1];
+        order[j] = i;
+    }
+    if (full) {
+        fprintf(stderr, "macbox_metal: hang watch: the GPU has not finished a command buffer for %.2fs; %d in flight (%llu never watched):\n",
+                hang_watch_secs(), n, (unsigned long long)atomic_load(&hang_untracked));
+    } else {
+        fprintf(stderr, "macbox_metal: hang watch: %.0fs after the report, %d in flight:\n", since, n);
+    }
+    for (int j = 0; j < n; j++) {
+        if (j == 16) {
+            fprintf(stderr, "macbox_metal: hang watch:   and %d more\n", n - j);
+            break;
+        }
+        int i = order[j];
+        struct hang_rec *r = &hang_recs[i];
+        const uint32_t *cells = hang_cells(i);
+        uint32_t last = r->encs < HANG_ENCS ? r->encs : HANG_ENCS - 1, done = 0, first = 0;
+        for (uint32_t k = 1; cells && k <= last; k++) {
+            if (cells[k]) done++;
+            else if (!first) first = k;
+        }
+        r->reported = 1;
+        fprintf(stderr, "macbox_metal: hang watch:   #%llu%s%s%s %s, in flight %.2fs, %u encoders",
+                (unsigned long long)r->id, r->label[0] ? " \"" : "", r->label, r->label[0] ? "\"" : "",
+                hang_status_name(hang_cbs[i].status), r->committed_seen > 0 ? now - r->committed_seen : 0.0, r->encs);
+        if (cells && r->encs) {
+            fprintf(stderr, ", %u with a mark", done);
+            if (first) fprintf(stderr, ", the first without: %u", first);
+        }
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "macbox_metal: hang watch: serials: submitted %llu, completed %llu; compute submitted %llu, signaled %llu\n",
+            (unsigned long long)last_serial, (unsigned long long)completed_serial(),
+            (unsigned long long)atomic_load(&last_compute_serial), (unsigned long long)compute_event.signaledValue);
+    if (!full) return;
+    for (int j = 0; j < n && j < 2; j++) {
+        int i = order[j];
+        struct hang_rec *r = &hang_recs[i];
+        const uint32_t *cells = hang_cells(i);
+        if (!r->encs) continue;
+        uint32_t last = r->encs < HANG_ENCS ? r->encs : HANG_ENCS - 1, shown = 0;
+        fprintf(stderr, "macbox_metal: hang watch: #%llu, its encoders %s (%u dispatches and passes noted, %u dropped):\n",
+                (unsigned long long)r->id, cells ? "without a mark" : "(marks are off)", r->n, r->lost);
+        for (uint32_t k = 1; cells && k <= last && shown < 8; k++) {
+            if (cells[k]) continue;
+            shown++;
+            uint32_t of = 0;
+            for (uint32_t c = 0; c < r->n; c++) {
+                if (r->crumbs[c].enc != k) continue;
+                if (of++ < 48) hang_print_crumb(&r->crumbs[c], "");
+            }
+            if (of > 48) fprintf(stderr, "macbox_metal: hang watch:     enc %u: and %u more\n", k, of - 48);
+            if (!of) fprintf(stderr, "macbox_metal: hang watch:     enc %u: the bridge's own work (no title dispatch)\n", k);
+        }
+        uint32_t large = 0;
+        for (uint32_t c = 0; c < r->n && large < 24; c++) {
+            const struct hang_crumb *cr = &r->crumbs[c];
+            if (!hang_crumb_is_large(cr)) continue;
+            if (!large++) fprintf(stderr, "macbox_metal: hang watch: #%llu, dispatches with large group counts:\n", (unsigned long long)r->id);
+            hang_print_crumb(cr, !cells || cr->enc > last ? "" : cells[cr->enc] ? " (marked)" : " (no mark)");
+        }
+    }
+}
+
+static void *hang_watch_thread(void *unused)
+{
+    (void)unused;
+    static const double again[] = { 2.0, 5.0, 10.0, 20.0 };
+    double limit = hang_watch_secs(), reported_at = 0;
+    // Looks often enough to see a commit well inside the limit.
+    useconds_t nap = limit >= 0.4 ? 200000 : (useconds_t)(limit * 500000.0);
+    int follow = 0;
+    for (;;) {
+        usleep(nap);
+        @autoreleasepool {
+            double now = CACurrentMediaTime();
+            int hung = 0;
+            os_unfair_lock_lock(&hang_lock);
+            for (int i = 0; i < HANG_CBS; i++) {
+                struct hang_rec *r = &hang_recs[i];
+                if (!r->used) continue;
+                MTLCommandBufferStatus st = hang_cbs[i].status;
+                if (st != MTLCommandBufferStatusCommitted && st != MTLCommandBufferStatusScheduled) continue;
+                if (r->committed_seen == 0) r->committed_seen = now;
+                else if (now - r->committed_seen >= limit) hung = 1;
+            }
+            if (hung && reported_at == 0) {
+                reported_at = now;
+                hang_report(now, 0, 1);
+                if (hang_stop_mode) {
+                    atomic_store_explicit(&hang_stop, 1, memory_order_release);
+                    fprintf(stderr, "macbox_metal: hang watch: later submissions are dropped (MACBOX_METAL_HANG_WATCH_STOP=1)\n");
+                }
+            } else if (reported_at > 0 && follow < 4 && now - reported_at >= again[follow]) {
+                hang_report(now, again[follow], 0);
+                follow++;
+            }
+            os_unfair_lock_unlock(&hang_lock);
+        }
+    }
+    return NULL;
 }
 
 OBJC
