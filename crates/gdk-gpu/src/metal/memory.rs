@@ -2923,6 +2923,13 @@ fn wrap_writable_opts(m: &super::Metal, at: usize, len: usize, no_resident: bool
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
+    // Open any `watch`-guarded pages under `watch`'s own locks and pin them in
+    // `watch::BUSY` for the duration of `m.wrap_opts(...)`. This guarantees:
+    // 1. `VirtualQuery` below only sees non-watch read-only pages, so a
+    //    concurrent `follow_retrack` / `Tracked::drop_many` can never race with
+    //    us and have a stale `old = PAGE_READONLY` restored onto an unwatched page.
+    // 2. No concurrent `take_many` can re-arm `PAGE_READONLY` mid-wrap.
+    let _writing = crate::watch::writing(at, len);
     let end = at.saturating_add(len);
     let mut changed = Vec::new();
     let mut here = at;
@@ -3405,19 +3412,22 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
 /// takes: the title reuses unmapped pages for its own data, so work still
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
-pub(crate) fn wait_for_gpu() {
-    wait_for_serial(super::queue::pending_token());
+/// Returns `true` if both GPU execution and CPU completion (`pay()`) finished.
+pub(crate) fn wait_for_gpu() -> bool {
+    wait_for_serial(super::queue::pending_token())
 }
 
 /// Waits until both the GPU and the CPU completion handler (`pay()`) have
 /// finished submission token `token` (with the same error-state bailout as
-/// [`wait_for_gpu`]).
-pub(crate) fn wait_for_serial(token: u64) {
+/// [`wait_for_gpu`]). Returns `true` if completed cleanly, `false` if GPU wait
+/// bailed early on a stalled error or `wait_paid` timed out.
+pub(crate) fn wait_for_serial(token: u64) -> bool {
     if super::queue::token_paid(token) {
-        return;
+        return true;
     }
+    let mut gpu_done = true;
     if let Some(serial) = super::queue::serial_for_token(token) {
-        let Some(m) = super::metal() else { return };
+        let Some(m) = super::metal() else { return true };
         let mut last_done = m.completed();
         if last_done < serial {
             let started = std::time::Instant::now();
@@ -3443,6 +3453,7 @@ pub(crate) fn wait_for_serial(token: u64) {
                     last_done = now_done;
                     last_progress = std::time::Instant::now();
                 } else if errors > 0 && last_progress.elapsed() > std::time::Duration::from_secs(3) {
+                    gpu_done = false;
                     break;
                 }
             }
@@ -3456,7 +3467,8 @@ pub(crate) fn wait_for_serial(token: u64) {
         }
         super::queue::advance_finished_tokens();
     }
-    super::queue::wait_paid(token);
+    let paid = super::queue::wait_paid(token);
+    gpu_done && paid
 }
 
 #[derive(Default)]
@@ -3477,40 +3489,91 @@ impl Removed {
     }
 }
 
-fn finish_removed(removed: Removed) {
+fn finish_removed(removed: Removed) -> bool {
     // Wait for every command buffer submitted before removal only when a
     // removed wrap/span was ever exposed to GPU work (`translate` or page table).
     // Wraps that were never referenced by the GPU (e.g. CPU-detiled textures
     // and unused streaming pages) cannot be touched by in-flight commands.
-    if removed.needs_wait {
-        wait_for_gpu();
-    }
+    let waited_ok = if removed.needs_wait {
+        wait_for_gpu()
+    } else {
+        true
+    };
     super::pages::free_ids(&removed.ids);
     drop(removed.views);
     for w in &removed.wraps {
         bury_wrap(w);
     }
+    waited_ok
 }
 
-/// Size of the OS allocation region starting at `at`, used when `unwrap(at, 0)`
-/// releases an unwrapped allocation while pending CPU writes exist.
-fn region_size(at: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+fn drain_overlapping_cpu_writes(
+    intervals: &[(usize, usize)],
+    cpu_write_token: Option<u64>,
+    held_overlap: bool,
+    waited_all: bool,
+    waited_all_ok: bool,
+) -> super::queue::DrainOutcome {
+    let mut timed_out = waited_all && !waited_all_ok;
+    if !waited_all
+        && let Some(tok) = cpu_write_token
+        && !wait_for_serial(tok)
+    {
+        timed_out = true;
+    }
+    if held_overlap
+        && super::queue::drain_held_cpu_writes(intervals) == super::queue::DrainOutcome::TimedOutCancelled
+    {
+        timed_out = true;
+    }
+    if timed_out {
+        super::queue::cancel_overlapping_cpu_writes(intervals);
+        super::queue::DrainOutcome::TimedOutCancelled
+    } else {
+        super::queue::DrainOutcome::Drained
+    }
+}
+
+/// Total span from `at` to the end of its `VirtualAlloc` allocation
+/// (`AllocationBase`), walking across protection boundaries created by
+/// `watch` (`PAGE_READONLY`/`PAGE_READWRITE` splits such as `MACBOX_TEX_FOLLOW_MIN=1`).
+pub(crate) fn allocation_size(at: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain out-struct filled by `VirtualQuery`.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: valid out-pointer of exact size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    (n != 0 && info.RegionSize > 0).then_some(info.RegionSize)
+    if n == 0 || info.RegionSize == 0 || info.State == MEM_FREE || info.AllocationBase.is_null() {
+        return None;
+    }
+    let alloc_base = info.AllocationBase;
+    let mut end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+    while end > at {
+        // SAFETY: plain out-struct filled by `VirtualQuery`.
+        let mut next: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out-pointer of exact size.
+        let nn = unsafe { VirtualQuery(end as *const _, &mut next, size_of_val(&next)) };
+        if nn == 0 || next.RegionSize == 0 || next.State == MEM_FREE || next.AllocationBase != alloc_base {
+            break;
+        }
+        let next_end = (next.BaseAddress as usize).saturating_add(next.RegionSize);
+        if next_end <= end {
+            break;
+        }
+        end = next_end;
+    }
+    let span = end.saturating_sub(at);
+    (span > 0).then_some(span)
 }
 
-pub(crate) fn unwrap(at: usize, orig_len: usize) {
+pub(crate) fn unwrap(at: usize, orig_len: usize) -> super::queue::DrainOutcome {
     let Some(m) = super::metal() else {
-        return;
+        return super::queue::DrainOutcome::Drained;
     };
     // Remove deferred pieces and live wraps atomically under `BUILDING -> WRAPS -> DEFERRED_WRAPS`
     // so `evict_cold_unexposed_wraps` cannot move a wrap into `DEFERRED_WRAPS`
     // across a concurrent `unwrap`.
-    let (removed, to_unlock, cpu_write_token) = {
+    let (removed, to_unlock, cpu_write_token, held_overlap, check_interval) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = unwrap_len(&map, at, orig_len);
@@ -3521,29 +3584,29 @@ pub(crate) fn unwrap(at: usize, orig_len: usize) {
             Vec::new()
         };
         let removed = remove_in(&mut map, at, len);
-        let check_len = if orig_len == 0 && len == 1 && super::queue::has_pending_cpu_writes() {
-            region_size(at).unwrap_or(1)
+        let check_len = if orig_len == 0 && super::queue::has_pending_or_held_cpu_writes() {
+            len.max(allocation_size(at).unwrap_or(1))
         } else {
             len.max(1)
         };
-        let cpu_write_token = super::queue::pending_cpu_write_token(&[(at, at.saturating_add(check_len))]);
-        (removed, to_unlock, cpu_write_token)
+        let interval = (at, at.saturating_add(check_len));
+        let cpu_write_token = super::queue::pending_cpu_write_token(&[interval]);
+        let held_overlap = super::queue::has_held_cpu_write_overlap(&[interval]);
+        (removed, to_unlock, cpu_write_token, held_overlap, interval)
     };
     for (s, l) in to_unlock {
         m.munlock_range(s, l);
     }
     let waited_all = removed.needs_wait;
-    if !removed.is_empty() {
+    let waited_all_ok = if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
         // everything already submitted before returning.
-        finish_removed(removed);
-    }
-    if !waited_all
-        && let Some(tok) = cpu_write_token
-    {
-        wait_for_serial(tok);
-    }
+        finish_removed(removed)
+    } else {
+        true
+    };
+    drain_overlapping_cpu_writes(&[check_interval], cpu_write_token, held_overlap, waited_all, waited_all_ok)
 }
 
 /// Sorts and coalesces overlapping or adjacent `(start, len)` ranges into
@@ -3605,37 +3668,48 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 /// (`write32`/`write64`, `buffer_downloads`, `texbacks`) targeting this virtual
 /// address is drained synchronously before returning so remapping a new
 /// physical page onto the same VA cannot redirect the late write.
-pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
-    super::metal()?;
-    let (removed, cpu_write_token) = {
+pub(crate) fn unwrap_deferred(at: usize, len: usize) -> (Option<u64>, super::queue::DrainOutcome) {
+    if super::metal().is_none() {
+        return (None, super::queue::DrainOutcome::Drained);
+    }
+    let (removed, cpu_write_token, held_overlap, interval) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = unwrap_len(&map, at, len);
         let removed = remove_in(&mut map, at, len);
-        let cpu_write_token = super::queue::pending_cpu_write_token(&[(at, at.saturating_add(len.max(1)))]);
-        (removed, cpu_write_token)
+        let interval = (at, at.saturating_add(len.max(1)));
+        let cpu_write_token = super::queue::pending_cpu_write_token(&[interval]);
+        let held_overlap = super::queue::has_held_cpu_write_overlap(&[interval]);
+        (removed, cpu_write_token, held_overlap, interval)
     };
-    if let Some(tok) = cpu_write_token {
-        wait_for_serial(tok);
+    let outcome = drain_overlapping_cpu_writes(&[interval], cpu_write_token, held_overlap, false, true);
+    let mut wait_token = finish_deferred_removed(removed);
+    if outcome == super::queue::DrainOutcome::TimedOutCancelled && wait_token.is_none() {
+        let tok = super::queue::pending_token();
+        if tok != 0 {
+            wait_token = Some(tok);
+        }
     }
-    finish_deferred_removed(removed)
+    (wait_token, outcome)
 }
 
 /// Batched version of [`unwrap_deferred`] for an `XMemUnmap` spanning many
 /// physical-page views: acquires `BUILDING.write`, `WRAPS.write`, and
 /// `SPANS.write` once across all coalesced intervals instead of once per page.
-pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> (Option<u64>, super::queue::DrainOutcome) {
     if ranges.is_empty() {
-        return None;
+        return (None, super::queue::DrainOutcome::Drained);
     }
     if ranges.len() == 1 {
         let (at, len) = ranges[0];
         return unwrap_deferred(at, len);
     }
-    super::metal()?;
+    if super::metal().is_none() {
+        return (None, super::queue::DrainOutcome::Drained);
+    }
     let intervals = coalesce_ranges(ranges);
     if intervals.is_empty() {
-        return None;
+        return (None, super::queue::DrainOutcome::Drained);
     }
     {
         let mut splits = SPLITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3645,17 +3719,44 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
             }
         }
     }
-    let (removed, cpu_write_token) = {
+    let (removed, cpu_write_token, held_overlap) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let removed = remove_intervals_in(&mut map, &intervals);
         let cpu_write_token = super::queue::pending_cpu_write_token(&intervals);
-        (removed, cpu_write_token)
+        let held_overlap = super::queue::has_held_cpu_write_overlap(&intervals);
+        (removed, cpu_write_token, held_overlap)
     };
-    if let Some(tok) = cpu_write_token {
-        wait_for_serial(tok);
+    let outcome = drain_overlapping_cpu_writes(&intervals, cpu_write_token, held_overlap, false, true);
+    let mut wait_token = finish_deferred_removed(removed);
+    if outcome == super::queue::DrainOutcome::TimedOutCancelled && wait_token.is_none() {
+        let tok = super::queue::pending_token();
+        if tok != 0 {
+            wait_token = Some(tok);
+        }
     }
-    finish_deferred_removed(removed)
+    (wait_token, outcome)
+}
+
+/// Drains any pending or held CPU-side completion writes targeting `[at, at + len)`
+/// even when the range currently has no live Metal wrap (e.g., remapping fresh
+/// physical pages onto a previously unmapped placeholder VA).
+pub(crate) fn drain_cpu_writes(at: usize, len: usize) -> super::queue::DrainOutcome {
+    if len == 0 || !super::queue::has_pending_or_held_cpu_writes() {
+        return super::queue::DrainOutcome::Drained;
+    }
+    if super::metal().is_none() {
+        return super::queue::DrainOutcome::Drained;
+    }
+    let interval = (at, at.saturating_add(len));
+    let (cpu_write_token, held_overlap) = {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        (
+            super::queue::pending_cpu_write_token(&[interval]),
+            super::queue::has_held_cpu_write_overlap(&[interval]),
+        )
+    };
+    drain_overlapping_cpu_writes(&[interval], cpu_write_token, held_overlap, false, true)
 }
 
 fn remove_in(map: &mut WrapsTable, at: usize, len: usize) -> Removed {

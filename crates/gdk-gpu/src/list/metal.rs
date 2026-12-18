@@ -291,20 +291,42 @@ impl Segment {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn push_test_buffer_download(&mut self, dst_va: u64, src_ptr: *const u8, len: usize) {
+        self.buffer_downloads.push(BufferDownload { dst_va, src_ptr, len, handle: 0 });
+    }
+
     /// Copies any unwrapped texture-to-buffer staging downloads back into title
     /// memory once the GPU has finished running this segment, and notifies
-    /// `crate::watch` of any GPU writes into title memory.
-    pub(crate) fn finish_downloads(&self) {
+    /// `crate::watch` of any GPU writes into title memory. Any destination
+    /// overlapping `cancel` is skipped so a timed-out unmap/remap cannot be
+    /// overwritten by a late completion.
+    pub(crate) fn finish_downloads(&self, cancel: Option<&crate::metal::queue::CpuWriteCancel>) {
         for d in &self.buffer_downloads {
             if d.len > 0 {
-                {
-                    let _writing = crate::watch::writing(d.dst_va as usize, d.len);
+                let start = d.dst_va as usize;
+                let end = start.saturating_add(d.len);
+                let mut wrote = false;
+                let mut do_copy = || {
+                    let _writing = crate::watch::writing(start, d.len);
                     crate::host::copy_mapped(d.dst_va as *mut u8, d.src_ptr, d.len, true);
+                    wrote = true;
+                };
+                match cancel {
+                    Some(c) => {
+                        c.run_if_live(start, end, do_copy);
+                    }
+                    None => do_copy(),
                 }
-                crate::descriptor::metal::mark_shadows_dirty_range(d.dst_va, d.len as u64);
+                if wrote {
+                    crate::descriptor::metal::mark_shadows_dirty_range(d.dst_va, d.len as u64);
+                }
             }
         }
         for &(at, len) in &self.gpu_writes {
+            if cancel.is_some_and(|c| c.is_cancelled(at, at.saturating_add(len))) {
+                continue;
+            }
             crate::watch::notify_written(at, len);
         }
     }
@@ -925,12 +947,39 @@ pub(crate) struct SubmittedSegment {
     segment: Arc<Segment>,
     /// Guest frame of this ExecuteCommandLists call, even if waits delay encoding.
     pub(crate) cadence_frame: u64,
+    /// Registration id in `metal::queue::HELD_CPU_WRITES` while this segment is
+    /// sitting in `STATE.held` (0 once handed off to `PENDING` or if it has no
+    /// CPU-side completion writes).
+    pub(crate) held_cpu_id: u64,
+    /// Per-segment cancellation guard populated if an unmap/remap times out
+    /// while waiting for this segment's CPU-side completion writes.
+    pub(crate) cpu_cancel: Option<Arc<crate::metal::queue::CpuWriteCancel>>,
 }
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { segment, cadence_frame: 0 }
+        Self { segment, cadence_frame: 0, held_cpu_id: 0, cpu_cancel: None }
+    }
+
+    pub(crate) fn take_held_cpu_id(&mut self) -> u64 {
+        std::mem::replace(&mut self.held_cpu_id, 0)
+    }
+
+    /// All title-memory virtual address ranges `[start, end)` that `pay()` will
+    /// write on the CPU when this segment completes (`after` bottom-of-pipe
+    /// writes, `buffer_downloads`, and `texbacks`).
+    pub(crate) fn all_cpu_write_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for &(at, _, bytes) in &self.segment.after {
+            let start = at as usize;
+            let end = start.saturating_add(bytes);
+            if end > start {
+                out.push((start, end));
+            }
+        }
+        self.segment.cpu_write_ranges(&mut out);
+        out
     }
 }
 
@@ -943,6 +992,10 @@ impl Deref for SubmittedSegment {
 
 impl Drop for SubmittedSegment {
     fn drop(&mut self) {
+        if self.held_cpu_id != 0 {
+            crate::metal::queue::finish_held_cpu_writes(&[self.held_cpu_id]);
+            self.held_cpu_id = 0;
+        }
         self.segment.in_flight.fetch_sub(1, Ordering::Release);
     }
 }
@@ -6537,7 +6590,7 @@ mod tests {
         for seg in &download.done {
             let serial = m.submit_words(seg.stream.words()).expect("submit download");
             assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
-            seg.finish_downloads();
+            seg.finish_downloads(None);
         }
         let mut reader = Recording::default();
         reader.sync_dirty_shadows();
