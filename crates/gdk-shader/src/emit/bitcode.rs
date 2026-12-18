@@ -545,13 +545,15 @@ impl Module {
     ///   (`fdiv`, `log2`, `rsqrt`, `exp2`).
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
+        let mut visited = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
-        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
-            if let V::Inst(idx) = v
-                && !strict[idx as usize]
-            {
+        let mark = |v: V, strict: &mut [bool], visited: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v {
                 strict[idx as usize] = true;
-                work.push(idx);
+                if !visited[idx as usize] {
+                    visited[idx as usize] = true;
+                    work.push(idx);
+                }
             }
         };
         for &idx in &self.strict_insts {
@@ -583,8 +585,8 @@ impl Module {
                         if matches!(*p, pred::ORD | pred::UNO | pred::UNE)
                             || (*p == pred::OEQ && a == b) =>
                     {
-                        mark(*a, &mut strict, &mut work);
-                        mark(*b, &mut strict, &mut work);
+                        mark(*a, &mut strict, &mut visited, &mut work);
+                        mark(*b, &mut strict, &mut visited, &mut work);
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
@@ -598,11 +600,11 @@ impl Module {
                                 .is_some_and(|id| self.strict_outputs.contains(&id))
                             && let Some(&val) = args.get(4)
                         {
-                            mark(val, &mut strict, &mut work);
+                            mark(val, &mut strict, &mut visited, &mut work);
                         } else if name.starts_with("dx.op.isSpecialFloat.")
                             && let Some(&val) = args.get(1)
                         {
-                            mark(val, &mut strict, &mut work);
+                            mark(val, &mut strict, &mut visited, &mut work);
                         }
                     }
                     _ => {}
@@ -616,13 +618,13 @@ impl Module {
                 for blk in &self.blocks {
                     for &s in &blk.body {
                         if let Op::Store(_, val) = self.insts[s as usize].op {
-                            mark(val, &mut strict, &mut work);
+                            mark(val, &mut strict, &mut visited, &mut work);
                         }
                     }
                 }
             }
             for_each_operand(&self.insts[i as usize].op, |v| {
-                mark(v, &mut strict, &mut work);
+                mark(v, &mut strict, &mut visited, &mut work);
             });
         }
         strict
@@ -2345,13 +2347,12 @@ impl Module {
                 };
                 match &inst.op {
                     Op::Bin(op, a, b) => {
-                        // Emit Apple-Silicon-safe LLVM 3.7 FastMathFlags (`0x19` =
-                        // UnsafeAlgebra | NSZ | ARCP, intentionally omitting `nnan`
-                        // and `ninf`) on non-strict f32 ops: lets `libmetalirconverter`
-                        // emit `reassoc nsz arcp contract afn` (1-cycle hardware `rcp`
-                        // on `fdiv 1.0, x` and hardware `ffma` contraction) while
-                        // keeping `SV_Position`/`SV_Depth*`, NaN/Inf checks, bitcasts,
-                        // and sign-bit negations (`fsub ±0.0, x`) strictly IEEE-exact.
+                        // Emit Apple-Silicon-safe LLVM 3.7 FastMathFlags (`0x18` =
+                        // NSZ | ARCP, omitting `UnsafeAlgebra` / `nnan` / `ninf`) on
+                        // non-strict f32 ops so `libmetalirconverter` can emit fast
+                        // reciprocals while keeping NaN and Inf semantics intact
+                        // (DXIL's bitcode reader treats bit 0 `UnsafeAlgebra` as
+                        // enabling both `nnan` and `ninf`).
                         let is_f32 = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
                         let is_rcp = *op == Bin::SDiv && self.f32_value(*a) == Some(1.0);
@@ -2361,7 +2362,7 @@ impl Module {
                             && !is_fneg
                             && (matches!(op, Bin::Add | Bin::Sub | Bin::Mul) || is_rcp)
                         {
-                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x19]);
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x18]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }
@@ -3196,6 +3197,30 @@ mod tests {
             let bytes = synthetic(regs, stages, read).write();
             assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
         }
+    }
+
+    #[test]
+    fn strict_fp_propagates_through_premarked_non_finite_mul_to_reciprocal() {
+        let mut m = Module { fast_fp: true, ..Default::default() };
+        let f32t = m.float();
+        let entry = m.new_block();
+        let x = m.f32(0);
+        let load_ty = m.func_ty(f32t, vec![]);
+        let load_fn = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadNone), false);
+        let dyn_x = m.call(entry, load_fn, vec![]);
+        let one = m.f32(1.0f32.to_bits());
+        let r = m.bin(entry, Bin::SDiv, one, dyn_x);
+        let p = m.bin(entry, Bin::Mul, x, r);
+        let _nan = m.cmp(entry, pred::UNO, p, p);
+        m.terminate(entry, Term::Ret);
+        let strict = m.strict_fp_insts();
+        let V::Inst(r_idx) = r else { unreachable!() };
+        let V::Inst(p_idx) = p else { unreachable!() };
+        assert!(strict[p_idx as usize], "mul consuming fdiv must be strict");
+        assert!(
+            strict[r_idx as usize],
+            "NaN comparison must propagate strictness back through pre-marked mul to reciprocal"
+        );
     }
 
     #[test]
