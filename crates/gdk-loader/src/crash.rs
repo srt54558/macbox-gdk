@@ -1271,7 +1271,6 @@ fn memory_at(address: usize) -> String {
 
 /// Whether the page at `address` is committed and readable (so a read of it
 /// will not fault inside this handler).
-#[cfg(feature = "diagnostics")]
 fn page_readable(address: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
@@ -1288,8 +1287,7 @@ fn page_readable(address: usize) -> bool {
 
 /// Reads up to `len` bytes from `address`, stopping at the first page that is
 /// not committed and readable, so a wild or partly-mapped pointer is safe.
-#[cfg(feature = "diagnostics")]
-fn read_guarded(address: usize, len: usize) -> Vec<u8> {
+pub fn read_guarded(address: usize, len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = address;
     while out.len() < len {
@@ -1302,6 +1300,92 @@ fn read_guarded(address: usize, len: usize) -> Vec<u8> {
         at += take;
     }
     out
+}
+
+/// Writes over the `len` bytes at `address`: `write` is handed them as a
+/// slice and fills them in.
+///
+/// Every page of the span is checked to be committed before one byte is
+/// touched, and each region's protection is made writable for the duration of
+/// `write` — an executable page writable-executable, so code stays runnable —
+/// and put back exactly as it was found afterwards. `None`, with `write`
+/// never called, when any page of the span is not committed or cannot be made
+/// writable: a wild address is refused rather than faulted, and a partly
+/// written buffer is not possible.
+pub fn write_guarded<T>(
+    address: usize,
+    len: usize,
+    write: impl FnOnce(&mut [u8]) -> T,
+) -> Option<T> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
+    let end = address.checked_add(len)?;
+    if len == 0 {
+        return None;
+    }
+    // The regions the span lies in, and the protection each one has now.
+    let mut regions: Vec<(usize, usize, u32)> = Vec::new();
+    let mut at = address;
+    while at < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: reads the address space's bookkeeping, not `at` itself.
+        let found = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if found == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & PAGE_GUARD != 0
+            || info.Protect & 0xff == PAGE_NOACCESS
+        {
+            return None;
+        }
+        // How many bytes of this region are inside the span.
+        let region_end = (at & !0xfff).saturating_add(info.RegionSize);
+        let take = region_end.min(end).checked_sub(at)?;
+        if take == 0 {
+            return None;
+        }
+        regions.push((at, take, info.Protect));
+        at += take;
+    }
+    // What each region's protection was, to put back afterwards.
+    let mut changed: Vec<(usize, usize, u32)> = Vec::with_capacity(regions.len());
+    for &(start, size, protection) in &regions {
+        let writable = match protection & 0xff {
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
+                PAGE_EXECUTE_READWRITE
+            }
+            _ => PAGE_READWRITE,
+        };
+        let mut previous = protection;
+        if protection & 0xff != writable {
+            // SAFETY: `start` and `size` are inside the region the query just
+            // described, and the protection is restored below.
+            let unprotected =
+                unsafe { VirtualProtect(start as *const _, size, writable, &mut previous) } != 0;
+            if !unprotected {
+                // Nothing has been written yet: put back what was changed so
+                // far, and leave the memory as it was found.
+                for &(start, size, previous) in &changed {
+                    // SAFETY: each of these was made writable just above.
+                    unsafe { VirtualProtect(start as *const _, size, previous, &mut 0) };
+                }
+                return None;
+            }
+        }
+        changed.push((start, size, previous));
+    }
+    // SAFETY: every byte of the span is committed, and each region holding part
+    // of it was just made writable; `len` bytes at `address` are one slice.
+    let span = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, len) };
+    let value = write(span);
+    for &(start, size, previous) in &changed {
+        // SAFETY: puts back exactly the protection the query reported.
+        unsafe { VirtualProtect(start as *const _, size, previous, &mut 0) };
+    }
+    Some(value)
 }
 
 #[cfg(test)]

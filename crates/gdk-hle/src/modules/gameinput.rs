@@ -13,9 +13,11 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+use gdk_core::controls::{Context, ControlsConfig, InputCode, PadTarget, ResolvedControls};
 
 use super::lock;
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
@@ -180,6 +182,150 @@ fn pc_keymap_enabled() -> bool {
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("pc"))
     })
+}
+
+fn legacy_keymap_forced() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| {
+        std::env::var("MACBOX_KEYMAP")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy"))
+    })
+}
+
+static RESOLVED_CONTROLS: RwLock<Option<ResolvedControls>> = RwLock::new(None);
+static CONTEXT_SOURCE: RwLock<Option<fn() -> Context>> = RwLock::new(None);
+
+/// Installs the `[controls]` configuration from `macbox.toml` so input execution
+/// uses the exact same 1:1 mapping that drives prompt icon labels.
+pub fn use_controls(cfg: &ControlsConfig) {
+    let resolved = cfg.resolve();
+    *RESOLVED_CONTROLS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(resolved);
+}
+
+/// Registers a live title-memory context detector (`OnFoot` / `InVehicle` / `Menu`).
+pub fn set_context_source(source: fn() -> Context) {
+    *CONTEXT_SOURCE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Some(source);
+}
+
+fn current_context() -> Context {
+    let ctx = if let Ok(val) = std::env::var("MACBOX_INPUT_CTX") {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "on_foot" | "foot" => Context::OnFoot,
+            "in_vehicle" | "vehicle" | "car" => Context::InVehicle,
+            "menu" => Context::Menu,
+            "any" => Context::Any,
+            _ => Context::Any,
+        }
+    } else if let Some(f) = *CONTEXT_SOURCE.read().unwrap_or_else(PoisonError::into_inner) {
+        f()
+    } else {
+        Context::Any
+    };
+    static LAST_CTX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(255);
+    let code = match ctx {
+        Context::Any => 0,
+        Context::OnFoot => 1,
+        Context::InVehicle => 2,
+        Context::Menu => 3,
+    };
+    if LAST_CTX.swap(code, Ordering::Relaxed) != code {
+        tracing::info!(context = ?ctx, "input: active context changed");
+    }
+    ctx
+}
+
+fn apply_pad_target(pad: &mut PadState, target: PadTarget, walk_scale: f32) {
+    match target {
+        PadTarget::Menu => pad.buttons |= MENU,
+        PadTarget::View => pad.buttons |= VIEW,
+        PadTarget::A => pad.buttons |= A,
+        PadTarget::B => pad.buttons |= B,
+        PadTarget::X => pad.buttons |= X,
+        PadTarget::Y => pad.buttons |= Y,
+        PadTarget::DPadUp => pad.buttons |= UP,
+        PadTarget::DPadDown => pad.buttons |= DOWN,
+        PadTarget::DPadLeft => pad.buttons |= LEFT,
+        PadTarget::DPadRight => pad.buttons |= RIGHT,
+        PadTarget::LeftShoulder => pad.buttons |= LEFT_SHOULDER,
+        PadTarget::RightShoulder => pad.buttons |= RIGHT_SHOULDER,
+        PadTarget::LeftStick => pad.buttons |= LEFT_STICK,
+        PadTarget::RightStick => pad.buttons |= RIGHT_STICK,
+        PadTarget::LeftTrigger => pad.left_trigger = 1.0,
+        PadTarget::RightTrigger => pad.right_trigger = 1.0,
+        PadTarget::LeftStickUp => pad.left_y = (pad.left_y + walk_scale).clamp(-1.0, 1.0),
+        PadTarget::LeftStickDown => pad.left_y = (pad.left_y - walk_scale).clamp(-1.0, 1.0),
+        PadTarget::LeftStickLeft => pad.left_x = (pad.left_x - walk_scale).clamp(-1.0, 1.0),
+        PadTarget::LeftStickRight => pad.left_x = (pad.left_x + walk_scale).clamp(-1.0, 1.0),
+        PadTarget::RightStickUp => pad.right_y = (pad.right_y + 1.0).clamp(-1.0, 1.0),
+        PadTarget::RightStickDown => pad.right_y = (pad.right_y - 1.0).clamp(-1.0, 1.0),
+        PadTarget::RightStickLeft => pad.right_x = (pad.right_x - 1.0).clamp(-1.0, 1.0),
+        PadTarget::RightStickRight => pad.right_x = (pad.right_x + 1.0).clamp(-1.0, 1.0),
+        PadTarget::WalkModifier => {}
+    }
+}
+
+fn eval_keyboard_controls(controls: &ResolvedControls, ctx: Context, keys: &[KeyState]) -> PadState {
+    let key_on = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    let walking = controls.entries.iter().any(|b| {
+        b.meta.target == PadTarget::WalkModifier
+            && ResolvedControls::is_active(b.meta.context, ctx)
+            && b.keys
+                .iter()
+                .any(|c| matches!(*c, InputCode::Key(vk) if key_on(vk)))
+    });
+    let walk_scale = if walking { 0.42 } else { 1.0 };
+    let mut pad = PadState::default();
+    let overridden = |vk: u8| {
+        ctx != Context::Any
+            && controls.entries.iter().any(|b| {
+                b.meta.context == ctx
+                    && b.keys.contains(&InputCode::Key(vk))
+            })
+    };
+    for binding in &controls.entries {
+        if !ResolvedControls::is_active(binding.meta.context, ctx) {
+            continue;
+        }
+        let pressed = binding.keys.iter().any(|c| {
+            matches!(*c, InputCode::Key(vk) if key_on(vk) && (binding.meta.context == ctx || !overridden(vk)))
+        });
+        if pressed {
+            apply_pad_target(&mut pad, binding.meta.target, walk_scale);
+        }
+    }
+    pad
+}
+
+fn eval_mouse_controls(
+    controls: &ResolvedControls,
+    ctx: Context,
+    mouse_buttons: u32,
+    scroll_up: bool,
+    scroll_down: bool,
+) -> PadState {
+    let mut pad = PadState::default();
+    for binding in &controls.entries {
+        if !ResolvedControls::is_active(binding.meta.context, ctx) {
+            continue;
+        }
+        let pressed = binding.keys.iter().any(|c| match *c {
+            InputCode::MouseLeft => mouse_buttons & 1 != 0,
+            InputCode::MouseRight => mouse_buttons & 2 != 0,
+            InputCode::MouseMiddle => mouse_buttons & 4 != 0,
+            InputCode::MouseWheelUp => scroll_up,
+            InputCode::MouseWheelDown => scroll_down,
+            InputCode::Key(_) => false,
+        });
+        if pressed {
+            apply_pad_target(&mut pad, binding.meta.target, 1.0);
+        }
+    }
+    pad
 }
 
 fn steer_ramp_enabled() -> bool {
@@ -352,6 +498,14 @@ fn fallback_with(keys: &[KeyState], pc: bool) -> PadState {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    if !legacy_keymap_forced()
+        && let Some(controls) = RESOLVED_CONTROLS
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+    {
+        return eval_keyboard_controls(controls, current_context(), keys);
+    }
     fallback_with(keys, pc_keymap_enabled())
 }
 
@@ -1635,7 +1789,25 @@ mod host {
                     return PadState::default();
                 }
                 let (right_x, right_y) = self.step_velocity(dx, dy);
-                let mut btns = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
+                let scroll_bits = scroll_pulse(scroll_y, &mut self.wheel, &mut self.last_wheel);
+                if !legacy_keymap_forced()
+                    && let Some(controls) = RESOLVED_CONTROLS
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                {
+                    let mut pad = eval_mouse_controls(
+                        controls,
+                        current_context(),
+                        buttons,
+                        scroll_bits & LEFT_SHOULDER != 0,
+                        scroll_bits & RIGHT_SHOULDER != 0,
+                    );
+                    pad.right_x = right_x;
+                    pad.right_y = right_y;
+                    return pad;
+                }
+                let mut btns = scroll_bits;
                 if buttons & 4 != 0 {
                     btns |= RIGHT_STICK; // MMB -> R3 (look behind / zoom)
                 }
@@ -2759,5 +2931,43 @@ mod tests {
         assert_eq!(s2, 1.0, "reaches full lock");
         let s3 = ramp_steer(1.0, 0.0, 0.03);
         assert!(s3 < 0.6 && s3 > 0.3, "fast recenter: {s3}");
+    }
+
+    #[test]
+    fn unified_controls_evaluate_on_foot_in_vehicle_and_rebinds() {
+        use gdk_core::controls::KeySpec;
+
+        let mut cfg = ControlsConfig::default();
+        cfg.bindings
+            .insert("enter_vehicle".to_owned(), KeySpec::One("G".to_owned()));
+        cfg.bindings
+            .insert("shoot".to_owned(), KeySpec::One("J".to_owned()));
+        cfg.bindings
+            .insert("jump".to_owned(), KeySpec::One("MouseLeft".to_owned()));
+        let resolved = cfg.resolve();
+
+        // On foot: W moves forward (left_y = 1.0, RT = 0.0); G enters vehicle (Y).
+        let on_foot = eval_keyboard_controls(&resolved, Context::OnFoot, &[key(b'W'), key(b'G')]);
+        assert_eq!(on_foot.left_y, 1.0);
+        assert_eq!(on_foot.right_trigger, 0.0);
+        assert_eq!(on_foot.buttons, Y);
+
+        // In vehicle: W engages vehicle engine / gas (RT = 1.0), S brakes (LT = 1.0).
+        let in_veh_w = eval_keyboard_controls(&resolved, Context::InVehicle, &[key(b'W')]);
+        assert_eq!(in_veh_w.right_trigger, 1.0);
+        assert_eq!(in_veh_w.left_trigger, 0.0);
+        let in_veh_s = eval_keyboard_controls(&resolved, Context::InVehicle, &[key(b'S')]);
+        assert_eq!(in_veh_s.left_trigger, 1.0);
+
+        // Mouse rebind: LMB bound to jump emits A rather than RT.
+        let mouse = eval_mouse_controls(&resolved, Context::OnFoot, 1, false, false);
+        assert_eq!(mouse.buttons, A);
+        assert_eq!(mouse.right_trigger, 0.0);
+
+        // Menu: Q switches tab left (LB), E switches tab right (RB).
+        let menu_q = eval_keyboard_controls(&resolved, Context::Menu, &[key(b'Q')]);
+        assert_eq!(menu_q.buttons, LEFT_SHOULDER);
+        let menu_e = eval_keyboard_controls(&resolved, Context::Menu, &[key(b'E')]);
+        assert_eq!(menu_e.buttons, RIGHT_SHOULDER);
     }
 }

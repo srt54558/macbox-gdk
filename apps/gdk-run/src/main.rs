@@ -7,6 +7,7 @@ mod census;
 mod inspect;
 mod pad_effects;
 mod plugins;
+mod prompts_hook;
 mod replay;
 mod run;
 mod shader;
