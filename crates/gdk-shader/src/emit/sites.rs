@@ -23,8 +23,7 @@ pub fn enabled() -> bool {
     })
 }
 
-/// Whether all 25 candidate-body sites are lowered as single-call opaque
-/// hardware `RayQuery` (`MACBOX_METAL_HW_RT_ALL=1`).
+/// Include candidate-body sites in hardware traversal (`MACBOX_METAL_HW_RT_ALL=1`).
 pub fn all_sites_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -234,23 +233,6 @@ pub(crate) fn candidate_field_mask(body: &Body) -> u8 {
         }
     }
     mask
-}
-
-/// True when a candidate-body site is a single-block front/back-face check
-/// (`body.loads` empty, `Commit::Ne(0xfe)`, no culling, no committed loads)
-/// that can be replaced by two single-call opaque hardware queries (back-face
-/// commit + clamped front-face side-channel) with zero `Proceed()` loop.
-fn is_dual_opaque_backface(s: &Site, c_pos: (usize, usize), j_pos: (usize, usize)) -> bool {
-    let Some(body) = &s.body else {
-        return false;
-    };
-    body.loads.is_empty()
-        && body.commit == Commit::Ne(0xfe)
-        && s.loads.is_empty()
-        && s.pair.is_none()
-        && (s.flags & (CULL_BACK_FACING_TRIANGLES | CULL_FRONT_FACING_TRIANGLES)) == 0
-        && c_pos.0 == j_pos.0
-        && c_pos.1 <= j_pos.1
 }
 
 /// Synthetic marker magic stored in `Instruction::words[0]`.
@@ -489,26 +471,24 @@ fn highest_vgpr(p: &Program) -> u16 {
 }
 
 /// First unused general SGPR (aligned to an even pair in wave64) for saving
-/// `EXEC` across `Proceed()` / `DualBackface` narrowing, or `None` if full.
+/// `EXEC` across `Proceed()` narrowing, or `None` if full.
 fn spare_sgpr(p: &Program) -> Option<u8> {
-    let mut hi = 0u8;
+    let mut used = [false; 106];
     for b in &p.blocks {
         for inst in &b.insts {
             for &(r, _) in inst.reads.iter().chain(&inst.writes) {
                 if let Reg::S(s) = r
                     && s < 106
                 {
-                    hi = hi.max(s + 1);
+                    used[usize::from(s)] = true;
                 }
             }
         }
     }
-    if p.wave64 {
-        let aligned = (hi + 1) & !1;
-        (aligned + 1 < 106).then_some(aligned)
-    } else {
-        (hi < 106).then_some(hi)
-    }
+    let width = 1 + usize::from(p.wave64);
+    used.chunks_exact(width)
+        .rposition(|regs| !regs.contains(&true))
+        .map(|i| (i * width) as u8)
 }
 
 fn encode_save_exec(save: u8, wave64: bool) -> u32 {
@@ -527,12 +507,6 @@ fn encode_and_exec_vcc(wave64: bool) -> u32 {
     // s_and_b64 exec, exec, vcc (SOP2 op 0x0F) or s_and_b32 exec_lo, exec_lo, vcc_lo (op 0x0E)
     let op = if wave64 { 0x0Fu32 } else { 0x0Eu32 };
     0x8000_0000 | (op << 23) | (0x7E << 16) | (0x6A << 8) | 0x7E
-}
-
-fn encode_and_saveexec_vcc(save: u8, wave64: bool) -> u32 {
-    // s_and_saveexec_b64 s[save:save+1], vcc (0x24) or s_and_saveexec_b32 s<save>, vcc_lo (0x3C)
-    let op = if wave64 { 0x24u32 } else { 0x3Cu32 };
-    0xBE80_0000 | (u32::from(save) << 16) | (op << 8) | 0x6A
 }
 
 fn encode_cbranch_execz() -> u32 {
@@ -602,7 +576,11 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
     if entry_idx < 64 && (shader_mask() & (1u64 << entry_idx)) == 0 {
         return None;
     }
-    let base_ord = first_ordinal(hash);
+    substitute_entry(entry, p, all_sites_enabled(), candidates_enabled())
+}
+
+fn substitute_entry(entry: &'static Entry, p: &Program, all: bool, candidates: bool) -> Option<Program> {
+    let base_ord = first_ordinal(entry.hash);
     let shared_spare = highest_vgpr(p);
     let exec_save = spare_sgpr(p);
 
@@ -613,7 +591,6 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
         xb: usize,
         spare: u8,
         cj: Option<((usize, usize), (usize, usize))>,
-        dual_backface: bool,
     }
 
     let mut matched: Vec<MatchedSite> = Vec::new();
@@ -641,47 +618,42 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             continue;
         }
         let ord = base_ord + idx as u32;
-        let (spare, cj, dual_backface) = if let Some(body) = &s.body {
-            if !all_sites_enabled() && !candidates_enabled() {
+        let (spare, cj) = if let Some(body) = &s.body {
+            if !all && !candidates {
                 continue;
             }
             if shared_spare + u16::from(SPARES) > 256 {
                 continue;
             }
-            if !candidates_enabled() {
-                // Single-call opaque hardware RayQuery: skips the Proceed()
-                // alpha-test callback loop while preserving all committed hit
-                // outputs and field loads.
-                (shared_spare as u8, None, false)
-            } else {
-                let find_inst = |off: usize| -> Option<(usize, usize)> {
-                    let bi = p
-                        .blocks
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, blk)| blk.offset <= off)
-                        .max_by_key(|(_, blk)| blk.offset)
-                        .map(|(bi, _)| bi)?;
-                    let ii = p.blocks[bi]
-                        .insts
-                        .iter()
-                        .position(|ins| ins.machine.offset >= off)
-                        .unwrap_or(p.blocks[bi].insts.len());
-                    Some((bi, ii))
-                };
-                let (Some(c_pos), Some(j_pos)) = (find_inst(body.c), find_inst(body.j)) else {
-                    continue;
-                };
-                let dual = exec_save.is_some() && is_dual_opaque_backface(s, c_pos, j_pos);
-                (shared_spare as u8, Some((c_pos, j_pos)), dual)
-            }
+            let find_inst = |off: usize| -> Option<(usize, usize)> {
+                let bi = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, blk)| blk.offset <= off)
+                    .max_by_key(|(_, blk)| blk.offset)
+                    .map(|(bi, _)| bi)?;
+                let ii = p.blocks[bi]
+                    .insts
+                    .iter()
+                    .position(|ins| ins.machine.offset >= off)
+                    .unwrap_or(p.blocks[bi].insts.len());
+                Some((bi, ii))
+            };
+            let (Some(c_pos), Some(j_pos)) = (find_inst(body.c), find_inst(body.j)) else {
+                continue;
+            };
+            // Even face-only bodies need the original decision. An instance
+            // can disable ray culling, so two opposite cull queries can both
+            // return the same front face instead of finding a back face.
+            (shared_spare as u8, Some((c_pos, j_pos)))
         } else if committed_field_mask(ord) != 0 {
             if shared_spare + u16::from(SPARES) > 256 {
                 continue;
             }
-            (shared_spare as u8, None, false)
+            (shared_spare as u8, None)
         } else {
-            (0, None, false)
+            (0, None)
         };
         matched.push(MatchedSite {
             ord,
@@ -690,10 +662,15 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             xb,
             spare,
             cj,
-            dual_backface,
         });
     }
-    if matched.is_empty() {
+    // Paired walks share post-walk loads. Their lanes must agree on
+    // whether those loads consume software pointers or committed fields.
+    if matched.is_empty() || matched.iter().any(|ms| {
+        ms.site.pair.is_some_and(|pair| {
+            !matched.iter().any(|other| other.ord == base_ord + pair as u32)
+        })
+    }) {
         return None;
     }
 
@@ -704,49 +681,7 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
             for &root_off in s.roots {
                 let _ = replace_load(blocks, root_off, LoadSrc::Const(1), p.wave64);
             }
-            if ms.dual_backface
-                && let (Some(body), Some((c_pos, j_pos)), Some(save_sgpr)) = (&s.body, ms.cj, exec_save)
-            {
-                // Dual-opaque back-face + nearest-front-face replacement:
-                // zero Proceed() loop, executes single-block body c..j at most
-                // once on lanes with a closer front-face hit.
-                let init_s = Synthetic {
-                    kind: Kind::Init,
-                    site: ms.ord,
-                    spare: ms.spare,
-                };
-                let b0_off = blocks[0].offset;
-                blocks[0].insts.insert(0, init_s.make_inst(b0_off, p.wave64));
-
-                let n = blocks.len();
-                let (body_blk, done_blk) = (n, n + 1);
-                let mk_blk = |offset: usize, insts: Vec<Inst>, exit: Exit| Block {
-                    offset,
-                    preds: Vec::new(),
-                    phis: Vec::new(),
-                    insts,
-                    exit,
-                };
-                let body_insts = blocks[c_pos.0].insts[c_pos.1..j_pos.1].to_vec();
-                let dual_s = Synthetic {
-                    kind: Kind::DualBackface,
-                    site: ms.ord,
-                    spare: ms.spare,
-                };
-                let flag = u32::from(ms.spare + PROCEED);
-                let test = decode_word(0x7C00_0000 | (0xC5 << 17) | (flag << 9) | 128, s.entry, p.wave64)?;
-                let narrow = decode_word(encode_and_saveexec_vcc(save_sgpr, p.wave64), s.entry, p.wave64)?;
-                let branch = decode_word(encode_cbranch_execz(), s.entry, p.wave64)?;
-                let restore = decode_word(encode_restore_exec(save_sgpr, p.wave64), s.exit, p.wave64)?;
-
-                blocks[ms.eb].insts = vec![dual_s.make_inst(s.entry, p.wave64), test, narrow, branch];
-                blocks[ms.eb].exit = Exit::Branch {
-                    taken: done_blk,
-                    not_taken: body_blk,
-                };
-                blocks.push(mk_blk(body.c, body_insts, Exit::Jump(done_blk)));
-                blocks.push(mk_blk(s.exit, vec![restore], Exit::Jump(ms.xb)));
-            } else if let (Some(body), Some((c_pos, j_pos))) = (&s.body, ms.cj) {
+            if let (Some(body), Some((c_pos, j_pos))) = (&s.body, ms.cj) {
                 // Insert Init at start of block 0.
                 let init_s = Synthetic {
                     kind: Kind::Init,
@@ -831,29 +766,17 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
                     spare: ms.spare,
                 };
 
-                let (eb_insts, head_insts, out_insts) = if let Some(save_sgpr) = exec_save {
-                    // Narrow EXEC monotonically across Proceed() iterations so
-                    // finished lanes never execute alpha-test texture fetches
-                    // or clobber side-channel registers, then restore EXEC in `out`.
-                    let save = decode_word(encode_save_exec(save_sgpr, p.wave64), s.entry, p.wave64)?;
-                    let narrow = decode_word(encode_and_exec_vcc(p.wave64), s.entry, p.wave64)?;
-                    let branch = decode_word(encode_cbranch_execz(), s.entry, p.wave64)?;
-                    let restore = decode_word(encode_restore_exec(save_sgpr, p.wave64), s.exit, p.wave64)?;
-                    (
-                        vec![trace_s.make_inst(s.entry, p.wave64), save],
-                        vec![proceed_s.make_inst(s.entry, p.wave64), test, narrow, branch],
-                        vec![restore, committed_s.make_inst(s.exit, p.wave64)],
-                    )
-                } else {
-                    let branch = decode_word(0xBF80_0000 | (6 << 16) | 0xFFFF, s.entry, p.wave64)?;
-                    (
-                        vec![trace_s.make_inst(s.entry, p.wave64)],
-                        vec![proceed_s.make_inst(s.entry, p.wave64), test, branch],
-                        vec![committed_s.make_inst(s.exit, p.wave64)],
-                    )
-                };
-
-                blocks[ms.eb].insts = eb_insts;
+                // A wave-wide VCC test alone leaves finished lanes running
+                // the body while another lane has a candidate. They can then
+                // overwrite the nearest rejected distance or material.
+                let save_sgpr = exec_save.ok_or("no register to restore candidate EXEC")?;
+                let save = decode_word(encode_save_exec(save_sgpr, p.wave64), s.entry, p.wave64)?;
+                let narrow = decode_word(encode_and_exec_vcc(p.wave64), s.entry, p.wave64)?;
+                let branch = decode_word(encode_cbranch_execz(), s.entry, p.wave64)?;
+                let restore = decode_word(encode_restore_exec(save_sgpr, p.wave64), s.exit, p.wave64)?;
+                let head_insts = vec![proceed_s.make_inst(s.entry, p.wave64), test, narrow, branch];
+                let out_insts = vec![restore, committed_s.make_inst(s.exit, p.wave64)];
+                blocks[ms.eb].insts = vec![trace_s.make_inst(s.entry, p.wave64), save];
                 blocks[ms.eb].exit = Exit::Jump(head);
 
                 let mut added = vec![
@@ -873,8 +796,7 @@ pub fn substituted(container_raw: &[u8], p: &Program) -> Option<Program> {
                 blocks.append(&mut added);
                 blocks.extend(tail);
             } else {
-                // Single-call opaque hardware RayQuery (also handles body: Some
-                // sites when MACBOX_METAL_HW_RT_CANDIDATES is not enabled).
+                // Only walks without candidate decisions may force opacity.
                 if committed_field_mask(ms.ord) != 0 {
                     let init_s = Synthetic {
                         kind: Kind::Init,
@@ -934,6 +856,88 @@ fn _check(_: ShaderError) {}
 mod tests {
     use super::*;
 
+    // One candidate writes its decision inside the walk. A single opaque
+    // query would accept even a rejected hit and lose the body's other writes.
+    fn candidate_program(site: &Site) -> Program {
+        let body = site.body.as_ref().unwrap();
+        let block = |offset, insts, exit| Block {
+            offset, insts, exit, preds: vec![], phis: vec![],
+        };
+        let mov_zero = |reg: u8, at| {
+            decode_word(0x7e00_0280 | (u32::from(reg) << 17), at, false).unwrap()
+        };
+        let words = [0xf198_9f01u32, 2, 0xbf81_0000];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut node = crate::gfx10::decode(&bytes).unwrap().remove(0);
+        node.offset = site.test;
+        let node = crate::ir::inst_of(node, false, 256).unwrap().unwrap();
+        let mut prelude = vec![mov_zero(100, site.view)];
+        prelude.extend(site.roots.iter().map(|&off| mov_zero(90, off)));
+        let mut decision = vec![mov_zero(body.decision, body.c)];
+        decision.extend(body.loads.iter().map(|&(off, _)| mov_zero(91, off)));
+        decision.push(mov_zero(92, body.j));
+        Program {
+            wave64: false,
+            thread_counts: false,
+            inputs: vec![],
+            blocks: vec![
+                block(0, prelude, Exit::Jump(1)),
+                block(site.entry, vec![node], Exit::Jump(2)),
+                block(body.c, decision, Exit::Jump(3)),
+                block(
+                    site.exit,
+                    site.loads.iter().map(|&(off, _)| mov_zero(93, off)).collect(),
+                    Exit::End,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn all_sites_keeps_the_candidate_decision_in_the_proceed_loop() {
+        for entry in TABLE {
+            for site in entry.sites.iter().filter(|s| s.body.is_some() && s.pair.is_none()) {
+                let body = site.body.as_ref().unwrap();
+                let p = candidate_program(site);
+                let q = substitute_entry(entry, &p, true, false).unwrap();
+                let insts = || q.blocks.iter().flat_map(|b| &b.insts);
+                let commit = insts().find(|i| Synthetic::of(&i.machine).is_some_and(|s| s.kind == Kind::Commit))
+                    .expect("a candidate must be able to reject the nearest triangle");
+                let decision = Reg::V(body.decision);
+                let value = insts().find_map(|i| {
+                    (i.machine.offset == body.c).then(|| i.write(decision)).flatten()
+                }).expect("the original decision");
+                let read = commit.read(decision).expect("commit predicate");
+                assert!(read == value || q.blocks.iter().flat_map(|b| &b.phis)
+                    .any(|phi| phi.value == read && phi.args == [value]));
+                assert!(crate::structure::structure(&q).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn paired_walks_cannot_mix_software_pointers_and_hardware_fields() {
+        let (entry, near) = TABLE.iter().find_map(|e| {
+            e.sites.iter().find(|s| s.pair.is_some() && !s.loads.is_empty()).map(|s| (e, s))
+        }).unwrap();
+        // The far walk failed matching. Its lanes still produce software
+        // pointers for the shared post-walk loads.
+        let p = candidate_program(near);
+        assert!(substitute_entry(entry, &p, true, false).is_none());
+    }
+
+    #[test]
+    fn no_exec_save_register_cannot_run_a_candidate_on_finished_lanes() {
+        let (entry, site) = TABLE.iter().find_map(|e| {
+            e.sites.iter().find(|s| s.body.is_some() && s.pair.is_none()).map(|s| (e, s))
+        }).unwrap();
+        let mut p = candidate_program(site);
+        for reg in 0..106u32 {
+            p.blocks[0].insts.push(decode_word(0xbe80_0380 | (reg << 16), 0, false).unwrap());
+        }
+        assert!(substitute_entry(entry, &p, true, false).is_none());
+    }
+
     #[test]
     fn decodes_synthetic_vcc_branch_words() {
         let test = decode_word(0x7C00_0000 | (0xC5 << 17) | (16 << 9) | 128, 0x100, false)
@@ -953,12 +957,6 @@ mod tests {
             let and_exec = decode_word(encode_and_exec_vcc(wave64), 0x100, wave64)
                 .expect("and exec must decode");
             assert_eq!(and_exec.name(), if wave64 { "s_and_b64" } else { "s_and_b32" });
-            let and_save = decode_word(encode_and_saveexec_vcc(24, wave64), 0x100, wave64)
-                .expect("and_saveexec must decode");
-            assert_eq!(
-                and_save.name(),
-                if wave64 { "s_and_saveexec_b64" } else { "s_and_saveexec_b32" }
-            );
             let restore = decode_word(encode_restore_exec(24, wave64), 0x100, wave64)
                 .expect("restore exec must decode");
             assert_eq!(restore.name(), if wave64 { "s_mov_b64" } else { "s_mov_b32" });
