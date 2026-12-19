@@ -6554,7 +6554,9 @@ static NTSTATUS make_pipeline(void *p)
             MTLCompileOptions *opts = [MTLCompileOptions new];
             opts.languageVersion = MTLLanguageVersion3_2;
             if (@available(macOS 15.0, *)) {
-                opts.mathMode = MTLMathModeFast;
+                // Relaxed can still fold ordered/unordered comparisons on Apple GPUs.
+                opts.mathMode = MTLMathModeSafe;
+                opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
             }
             // Direct MSL has an instant DXIL fallback in the caller: run a single
             // attempt under compiler_xpc_sem (no 2x retry loop on XPC interrupts).
