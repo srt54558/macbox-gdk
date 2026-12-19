@@ -2608,6 +2608,9 @@ impl Recording {
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        if crate::live_skip::skip(self.pipeline as This) {
+            return None;
+        }
         let p = self.bind_draw_rects_inner(expand);
         // `MACBOX_FG_AUTO=1`: every draw of the pass, rectangle lists too.
         if p.is_some() && self.fg_pass.is_some() {
