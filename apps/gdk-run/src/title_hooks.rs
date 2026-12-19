@@ -375,12 +375,13 @@ extern "system" fn hook_stream_band(
 /// executable hash does not match the profile's `blake3`.
 #[cfg(windows)]
 pub fn install(
+    image: &gdk_loader::LoadedImage,
     image_hash_hex: &str,
-    image_base: usize,
-    image_size: usize,
     series_s: bool,
     spawn_threads: bool,
 ) {
+    let image_base = image.base();
+    let image_size = image.info().size_of_image as usize;
     let Some(path_os) = std::env::var_os("MACBOX_TITLE_HOOKS") else {
         return;
     };
@@ -651,6 +652,18 @@ pub fn install(
     {
         installed.push(format!("pad_effects@{:#x}", effects.slot_rva));
     }
+
+    // Opt-in and read-only by default: swaps the movie-address slot, and only
+    // substitutes a movie when one is asked for (see `prompts_hook`); the
+    // sites are the profile's `[prompts]` section.
+    if let Some(note) = crate::prompts_hook::install(cfg.prompts.as_ref(), image) {
+        installed.push(note);
+    }
+
+    if install_context_probe(image_hash_hex, image_base) {
+        installed.push("input_context".to_owned());
+    }
+
     println!(
         "title-hooks    preset={preset_name}, output={:?}, scale={:?}, fps={:?}, tex_drop={tex_drop}, lod={:?}, hooks=[{}]",
         output_res,
@@ -659,6 +672,104 @@ pub fn install(
         lod_scale,
         installed.join(", ")
     );
+}
+
+#[cfg(windows)]
+fn install_context_probe(image_hash_hex: &str, image_base: usize) -> bool {
+    const GTA6_SERIES_BLAKE3_PREFIX: &str = "b99f876b74d4a77f";
+    if !image_hash_hex
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(GTA6_SERIES_BLAKE3_PREFIX)
+    {
+        return false;
+    }
+    static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    IMAGE_BASE.store(image_base, std::sync::atomic::Ordering::Release);
+
+    fn ptr_ok(at: usize) -> bool {
+        at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+    }
+
+    fn read_u8(addr: usize) -> Option<u8> {
+        gdk_loader::read_guarded(addr, 1).first().copied()
+    }
+
+    fn read_u16(addr: usize) -> Option<u16> {
+        let b = gdk_loader::read_guarded(addr, 2);
+        Some(u16::from_le_bytes(b.get(..2)?.try_into().ok()?))
+    }
+
+    fn read_u32(addr: usize) -> Option<u32> {
+        let b = gdk_loader::read_guarded(addr, 4);
+        Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+    }
+
+    fn read_u64(addr: usize) -> Option<usize> {
+        let b = gdk_loader::read_guarded(addr, 8);
+        usize::try_from(u64::from_le_bytes(b.get(..8)?.try_into().ok()?)).ok()
+    }
+
+    fn ped_component(base: usize, handle: u32, comp_id: usize) -> Option<usize> {
+        let idx = (handle & 0x1_FFFF) as usize;
+        let stride = read_u32(base + 0x0ABBEECC)? as usize;
+        let map = read_u64(base + 0x0ABBEED8)?;
+        if !ptr_ok(map) || stride == 0 {
+            return None;
+        }
+        let pools = read_u64(base + 0x0ABBEEE8)?;
+        if !ptr_ok(pools) {
+            return None;
+        }
+        let pool_base = read_u64(pools + comp_id * 16)?;
+        let elem_size = read_u64(pools + comp_id * 16 + 8)?;
+        if !ptr_ok(pool_base) || elem_size == 0 {
+            return None;
+        }
+        let slot = read_u16(map + (idx * stride + comp_id) * 2)? as usize;
+        if slot == 0xFFFF {
+            return None;
+        }
+        let comp = pool_base.checked_add(slot.checked_mul(elem_size)?)?;
+        ptr_ok(comp).then_some(comp)
+    }
+
+    fn detect() -> gdk_core::controls::Context {
+        use gdk_core::controls::Context;
+        let base = IMAGE_BASE.load(std::sync::atomic::Ordering::Acquire);
+        if base == 0 {
+            return Context::Any;
+        }
+        let ui_frontend = read_u8(base + 0x09848C01).unwrap_or(0);
+        let user_pause = read_u8(base + 0x0ABBE2E0).unwrap_or(0);
+        let menu_pause = read_u8(base + 0x0ABBE2E1).unwrap_or(0);
+        let sys_pause = read_u8(base + 0x07446278).unwrap_or(0);
+        if (ui_frontend | user_pause | menu_pause | sys_pause) != 0 {
+            return Context::Menu;
+        }
+        let Some(player) = read_u64(base + 0x0AB56E38) else {
+            return Context::OnFoot;
+        };
+        if !ptr_ok(player) || read_u8(player + 0x30) != Some(3) {
+            return Context::OnFoot;
+        }
+        let Some(handle) = read_u32(player + 0x9C) else {
+            return Context::OnFoot;
+        };
+        let c47 = ped_component(base, handle, 0x47);
+        if let Some(c47) = c47
+            && read_u32(c47 + 0x10).is_some_and(|f| f & 0x20 != 0)
+            && let Some(veh) = read_u64(c47 + 0x898)
+            && ptr_ok(veh)
+            && read_u8(veh + 0x30) == Some(2)
+        {
+            return Context::InVehicle;
+        }
+        Context::OnFoot
+    }
+
+    gdk_hle::modules::gameinput::set_context_source(detect);
+    true
 }
 
 #[cfg(test)]
@@ -684,6 +795,41 @@ mod tests {
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000);
         assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
         assert!(parse_upscaler_scale("off").is_none());
+    }
+
+    #[test]
+    fn the_profile_carries_the_prompt_sites() {
+        use gdk_core::title_hooks::{EntrySite, PointerSlot};
+
+        let fake_hash = "ab".repeat(32);
+        let doc = format!(
+            r#"
+blake3 = "{fake_hash}"
+
+[prompts]
+movie_slot = {{ rva = 0x200, expect = 0x100 }}
+class_lookup = {{ rva = 0x100, expect = [0x01, 0x02, 0x03, 0x04] }}
+"#
+        );
+        let parsed = TitleHooksFile::parse_toml(&doc).unwrap();
+        let prompts = parsed.prompts.as_ref().unwrap();
+        assert_eq!(
+            prompts.movie_slot,
+            Some(PointerSlot {
+                rva: 0x200,
+                expect: 0x100
+            })
+        );
+        assert_eq!(
+            prompts.class_lookup,
+            Some(EntrySite {
+                rva: 0x100,
+                expect: vec![0x01, 0x02, 0x03, 0x04]
+            })
+        );
+        // A profile without the section keeps working: the prompt hook is off.
+        let bare = TitleHooksFile::parse_toml(&format!("blake3 = \"{fake_hash}\"")).unwrap();
+        assert!(bare.prompts.is_none());
     }
 
     #[test]

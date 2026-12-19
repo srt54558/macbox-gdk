@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
+use crate::slot::SlotError;
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
@@ -47,6 +48,32 @@ pub struct BindReport {
     pub host: usize,
     pub title: usize,
     pub missing: Vec<MissingImport>,
+}
+
+/// Puts `pointer` in the 8-byte slot at `slot`, restoring the protection the
+/// page had.
+///
+/// # Safety
+/// `slot` points at an 8-byte slot inside the mapped image, readable, and no
+/// other thread writes it.
+unsafe fn write_slot(slot: *const u8, rva: usize, pointer: usize) -> Result<(), SlotError> {
+    let width = crate::slot::POINTER_BYTES;
+    let mut old = 0;
+    // SAFETY: an 8-byte slot inside the mapped image, per the caller.
+    if unsafe { VirtualProtect(slot as *const c_void, width, PAGE_READWRITE, &mut old) } == 0 {
+        return Err(SlotError::Unwritable {
+            rva,
+            error: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: the slot's page is writable for these 8 bytes and no other
+    // thread writes them.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(slot as *mut u8, width) };
+    let written = crate::slot::put_word(bytes, 0, pointer as u64);
+    let mut ignored = 0;
+    // SAFETY: restoring the protection we just changed.
+    unsafe { VirtualProtect(slot as *const c_void, width, old, &mut ignored) };
+    written
 }
 
 /// Writes the prepared copy into `dir` and maps it with the Windows loader.
@@ -204,6 +231,86 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
 impl LoadedImage {
     pub fn base(&self) -> usize {
         self.module as usize
+    }
+
+    /// Whether `[rva, rva + len)` lies in one section, and whether that
+    /// section is executable: `None` when it spans sections or is outside
+    /// the image.
+    fn in_code(&self, rva: usize, len: usize) -> Option<bool> {
+        /// `IMAGE_SCN_MEM_EXECUTE`.
+        const MEM_EXECUTE: u32 = 0x2000_0000;
+        if rva.checked_add(len)? > self.info.size_of_image as usize {
+            return None;
+        }
+        let (Ok(rva), Ok(len)) = (u32::try_from(rva), u32::try_from(len)) else {
+            return None;
+        };
+        self.info
+            .sections
+            .iter()
+            .find(|section| {
+                let Some(end) = section.rva.checked_add(section.virtual_size) else {
+                    return false;
+                };
+                rva >= section.rva && rva.checked_add(len).is_some_and(|at| at <= end)
+            })
+            .map(|section| section.characteristics & MEM_EXECUTE != 0)
+    }
+
+    /// The address of the code at `rva`, which must lie in a code section:
+    /// what a profile's entry RVAs and slot targets are checked against
+    /// before they are read through.
+    pub fn code_address(&self, rva: usize) -> Result<usize, SlotError> {
+        let size = self.info.size_of_image as usize;
+        if rva >= size {
+            return Err(SlotError::OutsideImage(rva));
+        }
+        if self.in_code(rva, 1) != Some(true) {
+            return Err(SlotError::NotCode(rva));
+        }
+        Ok(self.base() + rva)
+    }
+
+    /// The address of the 8-byte pointer slot at `rva`, which must lie in a
+    /// non-executable section.
+    fn pointer_slot(&self, rva: usize) -> Result<*mut usize, SlotError> {
+        let size = self.info.size_of_image as usize;
+        if rva.checked_add(crate::slot::POINTER_BYTES).is_none_or(|end| end > size) {
+            return Err(SlotError::OutsideImage(rva));
+        }
+        if !rva.is_multiple_of(crate::slot::POINTER_BYTES) {
+            return Err(SlotError::Misaligned(rva));
+        }
+        if self.in_code(rva, crate::slot::POINTER_BYTES) != Some(false) {
+            return Err(SlotError::NotData(rva));
+        }
+        Ok((self.base() + rva) as *mut usize)
+    }
+
+    /// The pointer the slot at `rva` holds, read before it is replaced.
+    ///
+    /// # Safety
+    /// No title thread runs yet, and the slot's page must be readable.
+    pub unsafe fn read_pointer(&self, rva: usize) -> Result<usize, SlotError> {
+        let slot = self.pointer_slot(rva)?;
+        // SAFETY: the slot was checked to lie inside the mapped image, in a
+        // data section, and its page is readable per the caller.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slot as *const u8, crate::slot::POINTER_BYTES)
+        };
+        Ok(crate::slot::word_at(bytes, 0)? as usize)
+    }
+
+    /// Puts `pointer` in the slot at `rva`, for a hook placed before the title
+    /// runs.
+    ///
+    /// # Safety
+    /// No title thread runs yet.
+    pub unsafe fn write_pointer(&self, rva: usize, pointer: usize) -> Result<(), SlotError> {
+        let slot = self.pointer_slot(rva)?;
+        // SAFETY: the slot lies inside the mapped image's data section and no
+        // title thread runs yet, per this function's contract.
+        unsafe { write_slot(slot as *const u8, rva, pointer) }
     }
 
     /// Parsed from the original image (imports, entry point, TLS callbacks).

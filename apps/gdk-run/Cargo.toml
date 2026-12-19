@@ -11,6 +11,8 @@ publish.workspace = true
 gdk-core.workspace = true
 gdk-pe.workspace = true
 gdk-loader.workspace = true
+# The GFx/SWF movie reader and writer the prompt hook labels with.
+gdk-formats.workspace = true
 gdk-hle.workspace = true
 gdk-gpu.workspace = true
 gdk-shader = { workspace = true, features = ["host"] }

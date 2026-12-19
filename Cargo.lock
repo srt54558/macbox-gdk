@@ -252,6 +252,9 @@ dependencies = [
 [[package]]
 name = "gdk-formats"
 version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+]
 
 [[package]]
 name = "gdk-gpu"
@@ -277,6 +280,7 @@ dependencies = [
 name = "gdk-hle"
 version = "0.1.0"
 dependencies = [
+ "gdk-core",
  "gdk-formats",
  "gdk-gpu",
  "gdk-loader",
@@ -333,6 +337,7 @@ dependencies = [
  "blake3",
  "clap",
  "gdk-core",
+ "gdk-formats",
  "gdk-gpu",
  "gdk-hle",
  "gdk-loader",

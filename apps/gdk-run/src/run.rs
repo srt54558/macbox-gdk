@@ -72,6 +72,17 @@ pub fn run(
         }
     }
     let cfg = gdk_core::Config::load()?;
+    // Opt-in: install the unified 1:1 `[controls]` mapping when `[controls]`
+    // is configured in `macbox.toml` or `MACBOX_KEYMAP=pc` is requested;
+    // otherwise keep upstream's default input behavior unchanged.
+    let keymap_pc = std::env::var("MACBOX_KEYMAP")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("pc"));
+    if !cfg.controls.bindings.is_empty() || keymap_pc {
+        gdk_hle::modules::gameinput::use_controls(&cfg.controls);
+    }
+    crate::prompts_hook::use_config(&cfg.prompts);
+    crate::prompts_hook::use_controls(&cfg.controls);
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     gdk_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
@@ -297,9 +308,8 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_hooks, policy)?);
     crate::title_hooks::install(
+        &image,
         &hash,
-        image.base(),
-        image.info().size_of_image as usize,
         matches!(console, Console::SeriesS),
         execute,
     );
@@ -344,6 +354,9 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let joined = main.join();
+    // The title has left its main thread: put its own movie-address builder
+    // back in the slot (a no-op unless the opt-in prompts hook was installed).
+    crate::prompts_hook::restore();
     loaded_plugins.shutdown();
     gdk_gpu::shutdown();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
