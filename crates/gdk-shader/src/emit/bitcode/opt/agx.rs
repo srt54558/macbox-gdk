@@ -272,8 +272,11 @@ impl Module {
                                 true
                             } else if short.starts_with("waveReadLaneAt.") {
                                 args.get(2).is_some_and(|&lane| is_u(lane, &uniform))
+                            } else if short == "createHandleFromBinding" {
+                                args.get(2).is_some_and(|&idx| is_u(idx, &uniform))
                             } else if short.starts_with("cbufferLoadLegacy.") {
-                                args.get(2).is_some_and(|&row| is_u(row, &uniform))
+                                args.get(1).is_some_and(|&h| is_u(h, &uniform))
+                                    && args.get(2).is_some_and(|&row| is_u(row, &uniform))
                             } else if short == "createHandleFromHeap" {
                                 args.get(1).is_some_and(|&idx| is_u(idx, &uniform))
                             } else if short == "annotateHandle" {
@@ -671,5 +674,49 @@ mod tests {
         assert!(!is_fmad(bc_add), "bitcast-inspected float must remain strict");
         // Verify bitcode emits cleanly with fast_fp=true and no panic.
         let _bc = m.write();
+    }
+
+    #[test]
+    fn fold_uniform_wave_reads_keeps_non_uniform_cbv_handle_non_uniform() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let void = m.void();
+        let i8p = m.ptr(i8t);
+        let handle = m.named_struct("dx.types.Handle", vec![i8p]);
+        let cbuf_ret = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+        let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let cbv_ty = m.func_ty(cbuf_ret, vec![i32t, handle, i32t]);
+        let cbv_fn = m.function("dx.op.cbufferLoadLegacy.i32", cbv_ty, Some(Attr::ReadOnly), false);
+        let b = m.new_block();
+        let k93 = m.i32(93);
+        let k0 = m.i32(0);
+        let k218 = m.i32(218);
+        let k59 = m.i32(59);
+        let no = m.bool(false);
+        let yes = m.bool(true);
+        let tid = m.call(b, tid_fn, vec![k93, k0]);
+        let cbv_h = m.call(b, heap_fn, vec![k218, tid, no, yes]);
+        let row0 = m.call(b, cbv_fn, vec![k59, cbv_h, k0]);
+        let idx = m.extract(b, row0, 0);
+        let tex_h = m.call(b, heap_fn, vec![k218, idx, no, yes]);
+        m.terminate(b, Term::Ret);
+
+        assert!(!m.fold_uniform_wave_reads());
+        let V::Inst(tid_h) = tex_h else { unreachable!() };
+        let Op::Call(_, args) = &m.insts[tid_h as usize].op else {
+            unreachable!()
+        };
+        assert_eq!(
+            m.int_value(args[3]),
+            Some(-1),
+            "cbufferLoadLegacy from a non-uniform CBV handle must keep nonUniformIndex=true"
+        );
     }
 }

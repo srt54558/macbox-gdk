@@ -843,9 +843,42 @@ impl Lower<'_> {
                 }
             } else {
                 let is_max = name == "v_max3_f32";
-                let tmp = self.s.m.f32(0);
-                self.note_max_min_bounds(tmp, is_max, a, bb);
-                self.note_max_min_bounds(r, is_max, tmp, cc);
+                let combine = |a: (Option<i16>, Option<i16>, bool),
+                               b: (Option<i16>, Option<i16>, bool)|
+                 -> (Option<i16>, Option<i16>, bool) {
+                    let (la, ua, fa) = a;
+                    let (lb, ub, fb) = b;
+                    let finite = fa && fb;
+                    if is_max {
+                        let lo = match (la, lb) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (Some(x), None) if fa => Some(x),
+                            (None, Some(y)) if fb => Some(y),
+                            _ => None,
+                        };
+                        let hi = ua.zip(ub).map(|(x, y)| x.max(y));
+                        (lo, hi, finite)
+                    } else {
+                        let lo = la.zip(lb).map(|(x, y)| x.max(y));
+                        let hi = match (ua, ub) {
+                            (Some(x), Some(y)) => Some(x.min(y)),
+                            (Some(x), None) if fa => Some(x),
+                            (None, Some(y)) if fb => Some(y),
+                            _ => None,
+                        };
+                        (lo, hi, finite)
+                    }
+                };
+                let info = |v: V| (self.lower_exp(v), self.upper_exp(v), self.is_finite(v));
+                let (lo, hi, _) = combine(combine(info(a), info(bb)), info(cc));
+                self.note_exp_bounds(r, lo, hi);
+                if is_max
+                    && [a, bb, cc]
+                        .into_iter()
+                        .any(|v| self.is_finite(v) && self.is_non_neg(v))
+                {
+                    self.known.non_neg.insert(r);
+                }
             }
         }
     }
