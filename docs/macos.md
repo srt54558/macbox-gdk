@@ -156,6 +156,9 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_TEXTURE_BACK_GRACE=<frames>` | Frames a texture the title mapped to read stays copied back after its last read map closes (default `120`); a later read map first catches it up |
 | `MACBOX_MOUSE_PAD=0\|1` | Native AppKit mouse-to-gamepad look (`Click window` to capture & hide cursor, `LMB` = RT, `RMB` = LT, `Scroll` = LB/RB, `Esc` / `F8` releases; default `1`) |
 | `MACBOX_MOUSE_SENS=<float>` | Mouse-to-right-stick sensitivity per delta unit (default `0.025`, range `0.001`–`1.0`) |
+| `MACBOX_PAD_RUMBLE=0` | Disable native controller vibration |
+| `MACBOX_USB_GIP=1` | Opt in to direct IOKit USB GIP polling for third-party Xbox controllers (`0xFF/0x47/0xD0`) not bound by macOS `GameController.framework` (default off) |
+| `MACBOX_PAD_USB_RUMBLE=0` | Disable USB GIP (`0x09`) motor vibration output for third-party USB GIP controllers |
 | `MACBOX_ONE_PAD=1` | The title sees one pad that is always there, the keyboard's stand-in, fed by the keyboard, the mouse and every controller (the buttons of all; of each stick axis and trigger, the one pushed furthest), so keyboard and controller work at the same time (`./macbox.sh --one-pad`). Without it the stand-in is there only while no connected controller has reported input, and a title that keeps to the pad it started with can lose it when a controller comes on. The cost: the controllers are no longer pads of their own, so two controllers are one player; the title's rumble goes to every controller. The log says `one pad: the title sees one pad ...` when it is on. Default off |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_KEYS_FILE=<path>` | Timed key presses read from a file in the `MACBOX_KEYS` format (commas or new lines). Each change to the file starts its timing again, so a script can drive a running title without focusing its window. |
@@ -230,7 +233,14 @@ performance preset.
 
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
 input and Core Haptics for rumble, including DualShock 4 controllers that
-expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
+expose haptic actuators. For third-party wired Xbox GIP controllers
+(USB class `0xFF`, subclass `0x47`, protocol `0xD0`) that macOS
+`GameController.framework` does not claim, `MACBOX_USB_GIP=1` enables direct
+user-space IOKit USB GIP polling (opt-in, off by default) and `0x09` rumble
+packets (`MACBOX_PAD_USB_RUMBLE=0` disables USB rumble). Pads already claimed
+by `GameController.framework` remain exclusively on the framework path so a
+controller never occupies two slots or receives competing rumble.
+`MACBOX_PAD_RUMBLE=0` disables controller vibration.
 A title profile (`MACBOX_TITLE_HOOKS`) with a `[pad_effects]` section also passes
 the title's adaptive trigger and light bar effects on to a DualSense;
 `MACBOX_PAD_EFFECTS=0` leaves them out.

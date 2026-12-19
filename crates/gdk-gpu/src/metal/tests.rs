@@ -7146,3 +7146,19 @@ fn a_resized_and_repainted_window_still_shows_the_layer() {
         assert_eq!(grew, f64::from(client.right) > 480.0, "the layer kept its first size");
     }
 }
+
+#[test]
+fn bridge_poll_gamepad_returns_bounded_state() {
+    let Some(m) = bridge("bridge_poll_gamepad_returns_bounded_state") else { return };
+    for slot in 0..4 {
+        if let Some((buttons, lt, rt, lx, ly, rx, ry)) = m.poll_gamepad(slot) {
+            assert_eq!(buttons & !0x3FFF, 0, "unexpected button bits {buttons:#x}");
+            assert!((0.0..=1.0).contains(&lt), "lt out of range: {lt}");
+            assert!((0.0..=1.0).contains(&rt), "rt out of range: {rt}");
+            for axis in [lx, ly, rx, ry] {
+                assert!((-1.0..=1.0).contains(&axis), "axis out of range: {axis}");
+            }
+        }
+    }
+    assert_eq!(m.errors(), 0);
+}
