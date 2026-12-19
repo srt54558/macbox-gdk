@@ -30,15 +30,31 @@ device while it plays; every tone after the switch must come from the new
 device.
 
 `tools/macos/tests/coreaudio-follow-default-decision.sh` is the automated
-check: it builds the device decision from both patches natively with a
+decision check: it builds the device decision from both patches natively with a
 stubbed default device and needs no Wine, no audio device and plays no sound.
 
+`tools/macos/tests/coreaudio-follow-default-rebind.sh` exercises live rebinding
+synchronization natively under ThreadSanitizer (stream release during paused
+rebind backoff and unit open, exclusive render-callback ownership across the
+old/replacement overlap window, and failed replacement leaving the original
+unit usable) without requiring Wine or audio hardware.
+
+`tools/macos/tests/coreaudio-follow-default.sh` exercises WASAPI stream setup,
+volume control, and teardown under CrossOver Wine with
+`MACBOX_AUDIO_FOLLOW_DEFAULT` enabled (default) and disabled (`=0`).
+
 A render stream follows macOS when it is opened on the current default output
-device. A stream opened on the device the driver last listed as the default
-endpoint is opened on the current default instead, so it follows as well. The
-driver receives only a device id, so a stream explicitly opened on that
-previously listed device cannot be told apart from one opened on "the default
-endpoint": after a switch it follows macOS to the new default as well. Set
+device: `coreaudio-follow-default-output.patch` tracks
+`kAudioHardwarePropertyDefaultOutputDevice` changes on a serial dispatch queue
+and hot-swaps active streams onto the new `HALOutput` device (retrying briefly
+during Bluetooth route handoff), synchronizing stream teardown and preventing
+concurrent render callbacks from double-consuming the stream. A stream opened
+on the device the driver last listed as the default endpoint is opened on the
+current default instead (`coreaudio-follow-default-reopen.patch`), so it
+follows as well. The driver receives only a device id, so a stream explicitly
+opened on that previously listed device cannot be told apart from one opened on
+"the default endpoint": after a switch it follows macOS to the new default as
+well (until re-enumeration lists the new default). Set
 `MACBOX_AUDIO_FOLLOW_DEFAULT=0` to pin every stream to the device it was
 opened on.
 
@@ -142,7 +158,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_SHADER_DUMP_DIR=<dir>` | Write each translated compute shader once as `<hash>.dxil` (and `<hash>.metal` when MSL was made; the first run with it translates compute shaders again, to make that) to a directory outside the repo, in the format `MACBOX_SHADER_OVERRIDE_DIR` reads back. Keep dumps local: they are derived from title code |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
-| `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the `AudioDeviceID` they were opened on (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`). Without it, a stream explicitly opened on the device that was the default when endpoints were listed also follows, since the driver cannot tell it from the default endpoint. Only the value `0` turns following off |
+| `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the `AudioDeviceID` they were opened on (`kAudioUnitSubType_HALOutput`) instead of binding to and live-rebinding on macOS `kAudioHardwarePropertyDefaultOutputDevice` changes (`MACBOX_AUDIO_FOLLOW_DEFAULT` defaults to on). Without it, a stream explicitly opened on the device that was last listed as the default also follows until endpoints are re-listed, since the driver cannot tell it from the default endpoint. Only the value `0` turns following off |
 | `MACBOX_EFFICIENCY_MODE=1` | Keep Windows process power throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`) instead of opting out of it at startup |
 | `MACBOX_PROCESS_PRIORITY=normal\|0` | Keep normal Windows process priority instead of raising it to `ABOVE_NORMAL_PRIORITY_CLASS` |
 | `MACBOX_APU_ASYNC=0` | Decode `XApu` Opus commands on the calling thread instead of the default pool of 4 workers, sharded by stream (`MACBOX_APU_WORKERS=<n>` sets the worker count, at most 8) |
