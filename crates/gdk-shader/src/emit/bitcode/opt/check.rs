@@ -570,7 +570,10 @@ pub(crate) fn run(m: &Module, seed: u64) -> (Vec<Event>, bool) {
                     let func = &m.funcs[*f as usize];
                     let mut w = vec![10, name_word(&func.name)];
                     w.extend(&args);
-                    match effects[*f as usize] {
+                    // As the clean-up classes the call: reads of a host
+                    // table or of buffers and textures the shader never
+                    // writes give the same whatever is stored.
+                    match m.class(&effects, i) {
                         Effect::Pure => {}
                         Effect::Reads => w.push(writes),
                         Effect::Lanes => w.push(lanes),
@@ -672,5 +675,49 @@ mod tests {
         };
         args[1] = in_t;
         assert!(ssa(&opt).is_err());
+    }
+
+    /// A program that reads the same place of a buffer before and after a
+    /// store to it, and stores what the second read gives; with `merged`,
+    /// the second read replaced by the first (as the clean-up's reuse across
+    /// blocks would). `immutable`: the buffer is one the shader cannot write
+    /// ([`Module::immutable_handles`], a host table).
+    fn read_store_read(merged: bool, immutable: bool) -> Module {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(fty);
+        let handle = m.function("dx.op.createHandleFromHeap", fty, Some(Attr::ReadNone), false);
+        let load = m.function("dx.op.rawBufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let store = m.function("dx.op.rawBufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let (zero, one) = (m.i32(0), m.i32(1));
+        let h = m.call(b, handle, vec![zero, zero, zero]);
+        if immutable {
+            m.immutable_handles.push(h);
+        }
+        let first = m.call(b, load, vec![zero, h, one]);
+        let x = m.bin(b, Bin::Add, first, zero);
+        m.call(b, store, vec![zero, h, x]);
+        let second = if merged { first } else { m.call(b, load, vec![zero, h, one]) };
+        m.call(b, store, vec![one, h, second]);
+        m.terminate(b, Term::Ret);
+        m
+    }
+
+    /// A read of a buffer the shader writes, taken from before a store to
+    /// it, is another program; a read of a host table the shader cannot
+    /// write is the same program (the clean-up merges those).
+    #[test]
+    fn the_checks_tell_a_read_past_a_store_by_whether_the_buffer_can_change() {
+        let runs = |m: &Module| SEEDS.iter().map(|&s| run(m, s)).collect::<Vec<_>>();
+        let writable = runs(&read_store_read(false, false));
+        assert_ne!(runs(&read_store_read(true, false)), writable, "a read moved past a store to its buffer");
+        let table = runs(&read_store_read(false, true));
+        assert_eq!(runs(&read_store_read(true, true)), table, "a host table's read past a store");
     }
 }
