@@ -3412,6 +3412,16 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
 
 const HASH_PRIME: u64 = 0x0100_0000_01b3;
 
+/// Takes `word` into a hash. The multiply moves a difference only towards the
+/// top bits, so the bytes are reversed after it: left there, a change to a
+/// word's top byte could be cancelled by one in the lane's next word. A byte
+/// swap, not a rotate, because it leaves x86's flags alone: under Rosetta the
+/// rotate cost the hash about half its speed, the swap about a fifth.
+#[inline(always)]
+fn mix_word(h: u64, word: u64) -> u64 {
+    (h ^ word).wrapping_mul(HASH_PRIME).swap_bytes()
+}
+
 /// Bytes of one block, a word for each lane.
 const HASH_BLOCK: usize = 64;
 
@@ -3444,7 +3454,7 @@ impl ContentHash {
         for (lane, word) in self.lanes.iter_mut().zip(block.as_chunks::<8>().0) {
             let word = u64::from_le_bytes(*word);
             self.nonzero |= word;
-            *lane = (*lane ^ word).wrapping_mul(HASH_PRIME);
+            *lane = mix_word(*lane, word);
         }
     }
 
@@ -3468,7 +3478,7 @@ impl ContentHash {
         for w in words {
             let w = u64::from_le_bytes(*w);
             nz |= w;
-            h = (h ^ w).wrapping_mul(HASH_PRIME);
+            h = mix_word(h, w);
         }
         for &b in bytes {
             nz |= u64::from(b);
@@ -6227,6 +6237,43 @@ mod tests {
         }
     }
 
+    /// Two changes to the top byte of words a hash lane takes one after the
+    /// other (the alpha of RGBA8 texels 64 bytes apart) must show: a multiply
+    /// moves a difference only up, so without more mixing it stays in eight
+    /// bits and one such pair in 256 cancels.
+    #[test]
+    fn the_content_hash_sees_changes_to_the_top_bytes_of_one_lane() {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for hash in [hash_bytes as fn(&[u8]) -> u64, hash_bytes_scalar] {
+            // In full blocks, and (40 bytes) in what is left after them.
+            for (len, step) in [(4096usize, 64usize), (40, 8)] {
+                let mut data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                let mut missed = 0;
+                for _ in 0..20_000 {
+                    let before = hash(&data);
+                    let first = 7 + next() as usize % (len / 8 - step / 8) * 8;
+                    let old = [data[first], data[first + step]];
+                    data[first] ^= 1 + (next() % 255) as u8;
+                    data[first + step] ^= 1 + (next() % 255) as u8;
+                    missed += u32::from(hash(&data) == before);
+                    [data[first], data[first + step]] = old;
+                }
+                assert_eq!(missed, 0, "changes missed of 20000, {len} bytes");
+                // The top bit of both.
+                let before = hash(&data);
+                data[7] ^= 0x80;
+                data[7 + step] ^= 0x80;
+                assert_ne!(hash(&data), before, "top bits, {len} bytes");
+            }
+        }
+    }
+
     #[test]
     fn hash_sub_and_pages_matches_separate_hash_bytes_bit_for_bit() {
         // Fixed synthetic vectors cover block and tail boundaries, and ensure
@@ -6235,15 +6282,15 @@ mod tests {
             (0, 1),
             (1, 17945837790116968214),
             (7, 13614112100894534261),
-            (8, 10011027994714698006),
-            (31, 6997648752663239916),
-            (32, 9040244871790408823),
-            (33, 14677945786925369254),
-            (63, 14505170036101536468),
-            (64, 13006857598721782998),
-            (65, 11474717364439850133),
-            (128, 7670787014077490799),
-            (1025, 7751968216682784567),
+            (8, 1653231893699686030),
+            (31, 6501854123730050590),
+            (32, 12512503344885150709),
+            (33, 15287184896899100916),
+            (63, 6316289700512982439),
+            (64, 8084058367570976396),
+            (65, 4162666960781497943),
+            (128, 1348494134722459981),
+            (1025, 7889037915395398156),
         ] {
             let bytes: Vec<u8> = (0..len).map(|i| ((i * 37 + 1) & 255) as u8).collect();
             assert_eq!(hash_bytes_scalar(&bytes), expected, "scalar hash for {len} bytes");
