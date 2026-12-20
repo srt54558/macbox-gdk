@@ -2576,24 +2576,20 @@ fn first_wrapped_mip(memory: usize, spans: &[(usize, usize)], slices: u32, mips:
 }
 
 /// Optional max dimension cap for streamed CPU-fed compressed mipmapped textures
-/// (`MACBOX_METAL_MAX_TEX_DIM=<px>`, `0` disables). Defaults to `512` on hosts
-/// with GPU working set `<= 20 GiB` (16–24 GiB Macs) so streamed texture heaps
-/// stay comfortably inside wired RAM without triggering macOS VM compression
-/// or `VirtualProtect` stalls.
+/// (`MACBOX_METAL_MAX_TEX_DIM=<px>`, `0` disables). Defaults to `256` on hosts
+/// with a GPU working set `<= 14 GiB` or `<= 18 GiB` of memory, and `512` with a
+/// working set `<= 20 GiB` or `<= 24 GiB` of memory (16–24 GiB Macs, also with
+/// a raised `iogpu.wired_limit_mb`), so streamed texture heaps stay comfortably
+/// inside wired RAM without triggering macOS VM compression or `VirtualProtect`
+/// stalls ([`default_max_tex_dim`]).
 fn max_tex_dim() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
     *CAP.get_or_init(|| {
         let cap = match std::env::var("MACBOX_METAL_MAX_TEX_DIM").ok() {
             Some(v) if !v.is_empty() => v.parse::<u64>().unwrap_or(0),
             _ => {
-                let ws = super::working_set();
-                if ws > 0 && ws <= (14 << 30) {
-                    256
-                } else if ws > 0 && ws <= (20 << 30) {
-                    512
-                } else {
-                    0
-                }
+                let host = super::metal().and_then(|m| m.host_memory()).map_or(0, |(total, ..)| total);
+                default_max_tex_dim(super::working_set(), host)
             }
         };
         if cap > 0 {
@@ -2601,6 +2597,30 @@ fn max_tex_dim() -> u64 {
         }
         cap
     })
+}
+
+/// [`max_tex_dim`] when `MACBOX_METAL_MAX_TEX_DIM` is unset, from the GPU
+/// working set Metal reports (`working_set`) and the machine's memory
+/// (`host_memory`, `hw.memsize`; 0 when unknown): the stricter of the two.
+/// The working set alone is not enough: raising `iogpu.wired_limit_mb` on a
+/// 24 GiB Mac reports about 21 GiB, which would lift the cap while the
+/// memory, and the title memory wrapped in it, stay the same (uncapped
+/// streamed textures then took the device past its working set).
+fn default_max_tex_dim(working_set: u64, host_memory: u64) -> u64 {
+    // 0 is no cap; a known size picks 256, 512 or no cap.
+    let tier = |bytes: u64, small: u64, mid: u64| match bytes {
+        0 => None,
+        b if b <= small => Some(256),
+        b if b <= mid => Some(512),
+        _ => Some(0),
+    };
+    let by_ws = tier(working_set, 14 << 30, 20 << 30);
+    let by_memory = tier(host_memory, 18 << 30, 24 << 30);
+    match (by_ws, by_memory) {
+        (Some(a), Some(b)) if a == 0 || b == 0 => a.max(b),
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or(0),
+    }
 }
 
 fn cap_mip_for_dims(width: u64, height: u64, mips: u32, compressed: bool) -> u32 {
@@ -5592,6 +5612,40 @@ pub(crate) fn test_done(t: &Arc<MetalTexture>) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The texture cap when it is not set: by the GPU working set Metal
+    /// reports and by the machine's memory, the stricter of the two, so a
+    /// raised `iogpu.wired_limit_mb` (a larger working set on the same
+    /// memory) does not lift the cap of a 16-24 GiB Mac.
+    #[test]
+    fn the_default_texture_cap_follows_the_machines_memory_too() {
+        const G: u64 = 1 << 30;
+        let gib = |x: f64| (x * G as f64) as u64;
+        for (memory, working_set, want) in [
+            (16 * G, gib(10.7), 256),
+            (18 * G, gib(12.0), 256),
+            (24 * G, gib(17.8), 512),
+            (24 * G, gib(21.0), 512), // iogpu.wired_limit_mb raised
+            (24 * G, gib(23.0), 512),
+            (16 * G, gib(15.0), 256), // raised on a 16 GiB Mac
+            (32 * G, gib(21.3), 0),
+            (36 * G, gib(28.1), 0),
+            (48 * G, gib(37.4), 0),
+            (64 * G, gib(51.8), 0),
+            (128 * G, gib(107.5), 0),
+            (0, gib(17.8), 512), // memory unknown: the working set alone
+            (24 * G, 0, 512),    // working set unknown: the memory alone
+            (0, 0, 0),
+        ] {
+            assert_eq!(
+                super::default_max_tex_dim(working_set, memory),
+                want,
+                "{} GiB memory, {:.1} GiB working set",
+                memory / G,
+                working_set as f64 / G as f64
+            );
+        }
+    }
 
     #[test]
     fn dirty_page_runs_match_the_sorted_page_union() {
