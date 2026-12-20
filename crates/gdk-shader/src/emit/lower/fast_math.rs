@@ -305,6 +305,12 @@ impl Lower<'_> {
             .flatten()
     }
 
+    /// Whether `v` is a constant known as [`Self::known_bits`] knows it whose
+    /// exponent bits are not all 0: no zero and no denormal.
+    pub(super) fn known_number(&self, v: V) -> bool {
+        self.known_bits(v).is_some_and(|k| k & EXP != 0)
+    }
+
     /// Whether sources 0 and 1 of `inst` are one value: the same operand,
     /// the same modifiers, no DPP or SDWA, with [`Mac::fast_math`].
     pub(super) fn same_sources(&self, inst: &Inst) -> bool {
@@ -353,11 +359,7 @@ impl Lower<'_> {
             let Some(k) = self.known_bits(constant).filter(|k| k & EXP != 0) else {
                 continue;
             };
-            let other = if beats(k) || (self.x.mac.agx_fast_valu != 0 && self.daz(&[other])) {
-                other
-            } else {
-                self.ftz(other)
-            };
+            let other = if beats(k) { other } else { self.ftz(other) };
             let (x, y) = if constant_second { (other, constant) } else { (constant, other) };
             return Some(self.binary(op, x, y));
         }
@@ -478,6 +480,16 @@ impl Lower<'_> {
             let hi = self.upper_exp(f).and_then(|e| (e + shift <= 126).then_some(e + shift));
             let non_neg = self.is_non_neg(f);
             let r = self.s.m.bin(self.cur, Bin::Mul, f, fk);
+            // A zero after the modifier is +0 (as below); the host's
+            // multiply flushes, so a compare with 0.0 finds it. Of a value
+            // known `>= +0` the product is no -0.
+            let r = if non_neg {
+                r
+            } else {
+                let zero = self.s.m.f32(0);
+                let tiny = self.s.m.cmp(self.cur, pred::OEQ, r, zero);
+                self.s.m.select(self.cur, tiny, zero, r)
+            };
             self.note_exp_bounds(r, lo, hi);
             if non_neg {
                 self.known.non_neg.insert(r);

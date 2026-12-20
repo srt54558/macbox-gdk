@@ -3360,14 +3360,13 @@ impl<'a> Lower<'a> {
     /// A 32-bit denormal as the console's float mode reads it: a zero of its
     /// sign, decided on the bits (the host's own denormal mode varies), or
     /// by a compare with zero on a host that compares denormals as zeros
-    /// ([`Self::daz`]).
+    /// ([`Self::daz`]). Also with [`Mac::agx_fast_valu`]: Apple GPUs read
+    /// denormals as zeros in arithmetic, but their minimum, maximum and
+    /// selects hand a denormal on as it is, so a value they may pick is
+    /// flushed (the GPU tests `metal::tests::agx_valu`).
     fn ftz(&mut self, f: V) -> V {
         if let Some(r) = self.ftz_known(f) {
             return r;
-        }
-        if self.x.mac.agx_fast_valu != 0 {
-            self.note_flushed(f);
-            return f;
         }
         let c = self.cur;
         let x = self.as_int(f);
@@ -3399,7 +3398,7 @@ impl<'a> Lower<'a> {
             // Equal operands are the host's equal ones, denormals among them.
             None if self.daz(&[a, b]) => {
                 let r = self.max_min_flushed(max, a, b);
-                if self.x.mac.agx_fast_valu != 0 { r } else { self.ftz(r) }
+                self.ftz(r)
             }
             None => {
                 let (a, b) = (self.ftz(a), self.ftz(b));
@@ -3658,9 +3657,17 @@ impl<'a> Lower<'a> {
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
+    ///
+    /// With [`Mac::agx_fast_valu`], on operands the host compares with
+    /// denormals as zeros ([`Self::daz`]), the operands stay unflushed and
+    /// the result is flushed: the compares then order a denormal as the
+    /// zero of its sign, an equal pair goes through the zeros' fix-up (whose
+    /// sign is the zeros'), and the median is one of the operands or that
+    /// fix-up, so its flush is the flushed operands' median.
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
+        let after = self.x.mac.agx_fast_valu != 0 && self.daz(&[a, b, third]);
+        let (a, b, third) = if after { (a, b, third) } else { (self.ftz(a), self.ftz(b), self.ftz(third)) };
         let mm = Self::max_min_flushed;
         let lo = mm(self, false, a, b);
         let hi = mm(self, true, a, b);
@@ -3671,6 +3678,7 @@ impl<'a> Lower<'a> {
         let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
         let r = self.s.m.select(c, nan, least, median);
+        let r = if after { self.ftz(r) } else { r };
         self.note_flushed(r);
         r
     }
@@ -7262,8 +7270,14 @@ impl<'a> Lower<'a> {
                 // else x. Denormal coordinates read as zeros of their sign,
                 // as the console's float mode reads them: picked and negated
                 // as they are, they would come out as the host's.
+                // With the switch, on operands compared as zeros where they
+                // are denormals (`Self::daz`), the face is the same and only
+                // the coordinate picked (and maybe negated) needs a flush;
+                // the face id is a constant and the major axis is doubled
+                // by the host's multiply, which flushes.
                 let (x, y, z) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let (x, y, z) = (self.ftz(x), self.ftz(y), self.ftz(z));
+                let after = self.x.mac.agx_fast_valu != 0 && self.daz(&[x, y, z]);
+                let (x, y, z) = if after { (x, y, z) } else { (self.ftz(x), self.ftz(y), self.ftz(z)) };
                 let (ax, ay, az) = (self.unary(6, x), self.unary(6, y), self.unary(6, z));
                 let zx = self.s.m.cmp(c, pred::OGE, az, ax);
                 let zy = self.s.m.cmp(c, pred::OGE, az, ay);
@@ -7315,6 +7329,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Mul, t, two)
                     }
                 };
+                let r = if after && matches!(name, "v_cubesc_f32" | "v_cubetc_f32") { self.ftz(r) } else { r };
                 float(self, r)
             }
             "v_movrels_b32" | "v_movreld_b32" | "v_movrelsd_b32" => {
@@ -7578,7 +7593,8 @@ impl<'a> Lower<'a> {
                     // floor(x), or floor(x + 0.5) with the half added exactly
                     // (x - floor(x) is exact in f32), of x with denormals read
                     // as zeros (measured on RDNA2 by the RDNA2 project).
-                    let flushed = self.ftz(a);
+                    // With the switch the host's floor does that itself.
+                    let flushed = if self.x.mac.agx_fast_valu != 0 { a } else { self.ftz(a) };
                     let fl = self.unary(27, flushed);
                     a = fl;
                     if name == "v_cvt_rpi_i32_f32" {

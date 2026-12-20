@@ -86,20 +86,34 @@ impl Lower<'_> {
 
     pub(super) fn max_min_for(&mut self, inst: &Inst, max: bool, a: V, b: V) -> V {
         if self.float_only_result(inst) {
-            let r = self.binary(if max { 35 } else { 36 }, a, b);
-            self.note_flushed(r);
-            return r;
+            return self.max_min_read_by_arithmetic(max, a, b);
         }
         self.max_min(max, a, b)
+    }
+
+    /// A minimum or maximum that only float arithmetic reads: the host's of
+    /// the operands unflushed. Its readers read a denormal it gives as the
+    /// zero of its sign, and the host orders a denormal against a zero of
+    /// the other sign as the console orders the zeros, so no flush is
+    /// needed (and the result is not known flushed). But of two zeros of
+    /// opposite signs the host may give either, and the sign shows in a sum
+    /// of zeros, a product, a minimum or a maximum: the fix-up for them
+    /// stays, unless both operands are known `>= +0` or one is a constant
+    /// that is no zero or denormal (then no such pair).
+    fn max_min_read_by_arithmetic(&mut self, max: bool, a: V, b: V) -> V {
+        let no_pair = (self.is_non_neg(a) && self.is_non_neg(b)) || self.known_number(a) || self.known_number(b);
+        if no_pair {
+            self.binary(if max { 35 } else { 36 }, a, b)
+        } else {
+            self.max_min_flushed(max, a, b)
+        }
     }
 
     pub(super) fn max_min3_for(&mut self, inst: &Inst, name: &str, a: V, b: V, c: V) -> V {
         let fast = self.float_only_result(inst);
         let mm = |l: &mut Self, max: bool, x: V, y: V| -> V {
             if fast {
-                let r = l.binary(if max { 35 } else { 36 }, x, y);
-                l.note_flushed(r);
-                r
+                l.max_min_read_by_arithmetic(max, x, y)
             } else {
                 l.max_min(max, x, y)
             }
@@ -141,9 +155,7 @@ impl Lower<'_> {
                             }
                         }
                     };
-                    let r = self.s.m.select(self.cur, nan, least, median);
-                    self.note_flushed(r);
-                    r
+                    self.s.m.select(self.cur, nan, least, median)
                 }
             }
             _ => self.med3(a, b, c),
