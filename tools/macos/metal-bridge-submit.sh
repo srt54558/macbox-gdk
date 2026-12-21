@@ -4472,9 +4472,22 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES_TIGHT = 8ull << 20;
-static const NSUInteger BUF_HEAP_BYTES_DEFAULT = 64ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
+
+// Making a new heap resident holds the caller for its whole size, used or
+// not: on an M4 0.6 ms for 32 MiB, 1.2 for 64, 2.9 for 128, the same in all
+// for the same bytes. `MACBOX_METAL_BUF_HEAP_MB` (8 to 256) sets the size.
+static int buf_heap_mb(void)
+{
+    static int cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("MACBOX_METAL_BUF_HEAP_MB");
+        int mb = e ? atoi(e) : 0;
+        cached = mb >= 8 && mb <= 256 ? mb : tight_heaps() ? 8 : 32;
+    });
+    return cached;
+}
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
 // `flags & 1`, for overwrite-only staging/copy buffers) for backing a
@@ -4519,10 +4532,10 @@ static NTSTATUS make_buffer(void *p)
             return 0;
         }
         // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
-        // (64 MiB default, 8 MiB under tight_heaps); verify 16 KiB page
+        // (`buf_heap_mb`); verify 16 KiB page
         // alignment required by mach_vm_remap. Lazy-resident physical chunks
         // (`flags & 2`) bypass shared heaps so they stay unresident until GPU touch.
-        const NSUInteger buf_heap_bytes = tight_heaps() ? BUF_HEAP_BYTES_TIGHT : BUF_HEAP_BYTES_DEFAULT;
+        const NSUInteger buf_heap_bytes = (NSUInteger)buf_heap_mb() << 20;
         if (!no_resident && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= buf_heap_bytes) {

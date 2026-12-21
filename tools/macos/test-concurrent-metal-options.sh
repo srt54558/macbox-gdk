@@ -31,6 +31,7 @@ fi
 extract archive_write_enabled tools/macos/metal-bridge.sh
 extract use_binary_archive tools/macos/metal-bridge.sh
 extract tight_heaps tools/macos/metal-bridge-submit.sh
+extract buf_heap_mb tools/macos/metal-bridge-submit.sh
 extract fps_overlay_enabled tools/macos/metal-bridge.sh
 extract present_stretch_enabled tools/macos/metal-bridge.sh
 cat >> "$tmp/probe.m" <<'EOF'
@@ -41,7 +42,8 @@ static void *worker(void *unused) {
     atomic_fetch_add(&ready, 1);
     while (!atomic_load(&start)) { }
     int value = which == 0 ? tight_heaps() : which == 1 ? archive_write_enabled() :
-                which == 2 ? use_binary_archive(0) : which == 3 ? fps_overlay_enabled() : present_stretch_enabled();
+                which == 2 ? use_binary_archive(0) : which == 3 ? fps_overlay_enabled() :
+                which == 5 ? buf_heap_mb() : present_stretch_enabled();
     if (value != expected) atomic_store(&failed, 1);
     return NULL;
 }
@@ -66,6 +68,10 @@ export TSAN_OPTIONS=halt_on_error=1
 if [ "${1:-all}" = all ] || [ "$1" = heaps ]; then
     env -u MACBOX_TIGHT_HEAPS "$tmp/probe" 0 0
     MACBOX_TIGHT_HEAPS=1 "$tmp/probe" 0 1
+    env -u MACBOX_TIGHT_HEAPS -u MACBOX_METAL_BUF_HEAP_MB "$tmp/probe" 5 32
+    MACBOX_TIGHT_HEAPS=1 "$tmp/probe" 5 8
+    MACBOX_TIGHT_HEAPS=1 MACBOX_METAL_BUF_HEAP_MB=64 "$tmp/probe" 5 64
+    for bad in 0 4 512 x; do env -u MACBOX_TIGHT_HEAPS MACBOX_METAL_BUF_HEAP_MB=$bad "$tmp/probe" 5 32; done
 fi
 for which in 1 2; do
     if [ "${1:-all}" != all ] && [ "${1:-all}" != "$which" ]; then continue; fi
