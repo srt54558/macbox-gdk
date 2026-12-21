@@ -47,6 +47,10 @@ pub(crate) struct Raster {
     /// colour targets and depth: thin wires and rails); `MACBOX_HIDE_WIRES=1`
     /// skips its draws ([`scene_conservative`]).
     pub(crate) scene: bool,
+    /// Conservative rasterization asked by a pass whose pixel program writes
+    /// memory, as one that bins lights into screen tiles does: a pixel it
+    /// misses is missing from what later passes read ([`binning`]).
+    pub(crate) binning: bool,
 }
 
 /// Static compute-shader hazard summary computed once at pipeline creation.
@@ -64,7 +68,20 @@ pub(crate) struct ComputeAccess {
     pub(crate) unbounded_tex_write: bool,
 }
 
+/// Whether the program names no resource at all.
+fn names_nothing(t: &super::Translated) -> bool {
+    let h = &t.host;
+    let host_access =
+        h.heap || h.heap_writes || h.memory || h.memory_writes || h.view_marks || !h.root_uavs.is_empty() || !h.root_srvs.is_empty();
+    t.used.is_empty() && !host_access
+}
+
 impl ComputeAccess {
+    /// Whether the program writes any memory.
+    fn writes(&self) -> bool {
+        self.uav_write_mask != 0 || self.writes_title_memory
+    }
+
     const CONSERVATIVE: Self = Self {
         uav_write_mask: 3,
         read_mask: 3,
@@ -79,14 +96,7 @@ impl ComputeAccess {
 
     fn from_translated(t: &super::Translated) -> Self {
         use gdk_shader::{ResourceType, RootType};
-        let has_host_access = t.host.heap
-            || t.host.heap_writes
-            || t.host.memory
-            || t.host.memory_writes
-            || t.host.view_marks
-            || !t.host.root_uavs.is_empty()
-            || !t.host.root_srvs.is_empty();
-        if t.used.is_empty() && !has_host_access {
+        if names_nothing(t) {
             return Self::CONSERVATIVE;
         }
         let mut out = Self {
@@ -852,6 +862,25 @@ fn scene_conservative(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: b
             .all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool())
 }
 
+/// Whether a pipeline of raster state `r` is a binning pass, its pixel
+/// program accessing `pixel` (`None`: no pixel program, or none known).
+/// Scene geometry that also writes feedback is not one.
+fn binning(r: &Raster, pixel: Option<&ComputeAccess>) -> bool {
+    r.conservative && !r.scene && pixel.is_some_and(ComputeAccess::writes)
+}
+
+/// Says once per kind that the title asks for conservative rasterization.
+fn note_conservative(r: &Raster) {
+    static SAID: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+    let (i, kind) = match (r.binning, r.scene) {
+        _ if !r.conservative => return,
+        (true, _) => (0, "binning (its pixel program writes memory)"),
+        (_, true) => (1, "scene geometry"),
+        _ => (2, "other"),
+    };
+    SAID[i].call_once(|| tracing::info!(kind, "metal: a pipeline asks for conservative rasterization"));
+}
+
 /// The targets, blending, depth state and raster state of `g`.
 fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster), &'static str> {
     let mut t = RenderTargets { samples: u64::from(g.samples.Count.max(1)), ..Default::default() };
@@ -914,6 +943,8 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         clip: u64::from(!r.DepthClipEnable.as_bool()),
         conservative: r.ConservativeRaster.0 != 0,
         scene: scene_conservative(g, &blend, stencil_on),
+        // `MetalPipeline::new` knows the programs.
+        binning: false,
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -1154,9 +1185,14 @@ impl MetalPipeline {
         let mut reads_typed_buffer = false;
         let mut writes_buf_uavs = false;
         let mut writes_title_memory = false;
+        let mut pixel = None;
         for (s, _) in &stages {
             if let Some(t) = s.translated() {
                 let acc = ComputeAccess::from_translated(t);
+                // One that names no resource writes none.
+                if s.stage == "pixel" && !names_nothing(t) {
+                    pixel = Some(acc);
+                }
                 writes_tex_uavs |= (acc.uav_write_mask & 2) != 0;
                 reads_typed_buffer |= t.reads_typed_buffer;
                 writes_buf_uavs |= (acc.uav_write_mask & 1) != 0;
@@ -1168,6 +1204,13 @@ impl MetalPipeline {
                 writes_title_memory = true;
             }
         }
+        // UAV writes (atomics, counters) are not scene geometry.
+        let raster = Raster {
+            binning: binning(&raster, pixel.as_ref()),
+            scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory,
+            ..raster
+        };
+        note_conservative(&raster);
         let threads = render.threads;
         // Only the pipeline log says whether it was shared.
         #[cfg(not(feature = "diagnostics"))]
@@ -1186,8 +1229,7 @@ impl MetalPipeline {
             #[cfg(feature = "diagnostics")]
             render_log: Some(render_log(&crate::metal::render_key(first, fragment, &targets, &inputs), shared)),
             depth,
-            // UAV writes (atomics, counters) are not scene geometry.
-            raster: Raster { scene: raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory, ..raster },
+            raster,
             layout,
             stages,
             geometry: geometry.map(|_| threads),
@@ -1313,6 +1355,30 @@ mod tests {
         };
         assert!(scene(&stencil(D3D12_STENCIL_OP_REPLACE)), "stencil replace is replay-safe");
         assert!(!scene(&stencil(D3D12_STENCIL_OP_INCR)), "stencil increment is not");
+    }
+
+    /// A conservative-raster pass whose pixel program writes memory is a
+    /// binning pass; one that writes none, scene geometry and a pass that
+    /// asks for no conservative rasterization are not.
+    #[test]
+    fn binning_passes_write_memory_from_the_pixel_program() {
+        let none = ComputeAccess {
+            uav_write_mask: 0,
+            writes_title_memory: false,
+            ..ComputeAccess::CONSERVATIVE
+        };
+        let pass = Raster { conservative: true, ..Default::default() };
+        for writes in [
+            ComputeAccess { uav_write_mask: 1, ..none },
+            ComputeAccess { uav_write_mask: 2, ..none },
+            ComputeAccess { writes_title_memory: true, ..none },
+        ] {
+            assert!(binning(&pass, Some(&writes)), "{writes:?}");
+            assert!(!binning(&Raster { scene: true, ..pass }, Some(&writes)), "scene geometry");
+            assert!(!binning(&Raster { conservative: false, ..pass }, Some(&writes)), "not asked for");
+        }
+        assert!(!binning(&pass, Some(&none)), "only reads");
+        assert!(!binning(&pass, None), "no pixel program");
     }
 
     #[test]

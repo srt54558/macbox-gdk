@@ -3457,17 +3457,33 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 /// pixels, so it suits shaders whose writes are idempotent (atomic OR,
 /// min, max), as binning shaders are.
 /// `MACBOX_METAL_CONSERVATIVE`: samples per axis, 1 (off, the default),
-/// 3 (half-pixel steps, 9x draws) or 5 (quarter-pixel steps, 25x draws).
-fn conservative_offsets() -> &'static [(f32, f32)] {
-    static OFFSETS: std::sync::OnceLock<Vec<(f32, f32)>> = std::sync::OnceLock::new();
-    OFFSETS.get_or_init(|| {
-        let n = match std::env::var("MACBOX_METAL_CONSERVATIVE").ok().and_then(|v| v.trim().parse::<u32>().ok()) {
-            Some(2 | 3) => 3,
-            Some(4..) => 5,
-            _ => 1,
-        };
-        conservative_grid(n)
-    })
+/// 3 (half-pixel steps, 9x draws) or 5 (quarter-pixel steps, 25x draws);
+/// `binning`: 3, for binning passes alone (`Raster::binning`).
+fn conservative_offsets(r: &crate::pipeline::metal::Raster) -> &'static [(f32, f32)] {
+    static MODE: std::sync::OnceLock<(Vec<(f32, f32)>, bool)> = std::sync::OnceLock::new();
+    let (offsets, binning_only) = MODE.get_or_init(|| {
+        let (n, binning_only) = conservative_mode(std::env::var("MACBOX_METAL_CONSERVATIVE").ok().as_deref());
+        (conservative_grid(n), binning_only)
+    });
+    if conservative_repeats(r, *binning_only) { offsets } else { &[] }
+}
+
+/// `MACBOX_METAL_CONSERVATIVE`'s rule: samples per axis, and whether only
+/// binning passes are repeated.
+fn conservative_mode(value: Option<&str>) -> (u32, bool) {
+    match value.map(str::trim) {
+        Some("binning") => (3, true),
+        Some(v) => match v.parse::<u32>() {
+            Ok(2 | 3) => (3, false),
+            Ok(4..) => (5, false),
+            _ => (1, false),
+        },
+        None => (1, false),
+    }
+}
+
+fn conservative_repeats(r: &crate::pipeline::metal::Raster, binning_only: bool) -> bool {
+    r.conservative && (r.binning || !binning_only)
 }
 
 /// `MACBOX_HIDE_WIRES=1`: skip the draws of scene pipelines that ask for
@@ -3499,8 +3515,8 @@ impl Recording {
     /// when pipeline `p` asked for conservative rasterization, then
     /// restores the viewports.
     fn conservative_repeat(&mut self, p: &crate::pipeline::metal::MetalPipeline, emit: impl Fn(&mut crate::metal::Stream)) {
-        let offsets = conservative_offsets();
-        if !p.raster.conservative || offsets.is_empty() || self.viewports.is_empty() {
+        let offsets = conservative_offsets(&p.raster);
+        if offsets.is_empty() || self.viewports.is_empty() {
             return;
         }
         let base = self.viewports.clone();
@@ -6179,6 +6195,21 @@ mod tests {
         let five = super::conservative_grid(5);
         assert_eq!(five.len(), 24);
         assert!(five.contains(&(-0.25, 0.25)));
+    }
+
+    #[test]
+    fn conservative_binning_repeats_binning_passes_alone() {
+        use super::{conservative_mode, conservative_repeats};
+        assert_eq!(conservative_mode(Some(" binning ")), (3, true));
+        for (value, samples) in [(None, 1), (Some("1"), 1), (Some("x"), 1), (Some("3"), 3), (Some("5"), 5)] {
+            assert_eq!(conservative_mode(value), (samples, false), "{value:?}");
+        }
+        let plain = crate::pipeline::metal::Raster::default();
+        let other = crate::pipeline::metal::Raster { conservative: true, ..plain };
+        let binning = crate::pipeline::metal::Raster { binning: true, ..other };
+        for (r, all, only) in [(plain, false, false), (other, true, false), (binning, true, true)] {
+            assert_eq!((conservative_repeats(&r, false), conservative_repeats(&r, true)), (all, only), "{r:?}");
+        }
     }
 
     use super::*;
