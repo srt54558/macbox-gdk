@@ -168,21 +168,45 @@ static inline float covat(constant A &a, int2 q) {
     float c = float(a.cov.read(uint2(q)).r) * a.gain;
     return saturate((c - a.thin) / max(1.0f - a.thin, 1e-3f));
 }
-kernel void main_cs(constant A &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]]) {
+// 8x8 threads per group; the group's window (apron 3) is read once into
+// threadgroup memory, and a group with no coverage stops after that.
+#define TG 8
+#define AP 3
+#define TW (TG + 2 * AP)
+kernel void main_cs(constant A &a [[buffer(2)]], uint2 gid [[thread_position_in_grid]],
+                    uint2 lid [[thread_position_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {
+    threadgroup half cv[TW * TW];
+    threadgroup half3 cl[TW * TW];
+    threadgroup atomic_uint any_cov;
+    uint li = lid.y * TG + lid.x;
+    if (li == 0u) atomic_store_explicit(&any_cov, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int2 origin = int2(tg * TG) - AP;
+    bool mine = false;
+    for (uint i = li; i < TW * TW; i += TG * TG) {
+        float c = covat(a, origin + int2(i % TW, i / TW));
+        cv[i] = half(c);
+        mine = mine || c >= 1.0f / 64.0f;
+    }
+    if (mine) atomic_store_explicit(&any_cov, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (atomic_load_explicit(&any_cov, memory_order_relaxed) == 0u) return;
+    for (uint i = li; i < TW * TW; i += TG * TG)
+        cl[i] = half3(tm(load(a, origin + int2(i % TW, i / TW))));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (any(gid >= a.size)) return;
-    int2 p = int2(gid);
-    int r = int(min(a.radius, 3u));
+    int r = int(min(a.radius, uint(AP)));
+    int2 c0i = int2(lid) + AP;
     // Hair colour: the window weighted by coverage.
     float cmax = 0.0f, wh = 0.0f;
     float3 h = 0.0f;
     for (int y = -r; y <= r; y++) {
         for (int x = -r; x <= r; x++) {
-            float c = covat(a, p + int2(x, y));
+            int i = (c0i.y + y) * TW + c0i.x + x;
+            float c = float(cv[i]);
             cmax = max(cmax, c);
-            if (c > 0.0f) {
-                h += tm(load(a, p + int2(x, y))) * (c * c);
-                wh += c * c;
-            }
+            h += float3(cl[i]) * (c * c);
+            wh += c * c;
         }
     }
     if (cmax < 1.0f / 64.0f || wh < 0.25f) return;
@@ -194,8 +218,9 @@ kernel void main_cs(constant A &a [[buffer(2)]], uint2 gid [[thread_position_in_
     float wb = 0.0f, nb = 0.0f;
     for (int y = -r; y <= r; y++) {
         for (int x = -r; x <= r; x++) {
-            float c = covat(a, p + int2(x, y));
-            float3 t = tm(load(a, p + int2(x, y)));
+            int i = (c0i.y + y) * TW + c0i.x + x;
+            float c = float(cv[i]);
+            float3 t = float3(cl[i]);
             float3 u = t - h;
             float k = (1.0f - c) * (1.0f - c);
             float kb = k * (0.01f + dot(u, u));
@@ -203,8 +228,8 @@ kernel void main_cs(constant A &a [[buffer(2)]], uint2 gid [[thread_position_in_
             lo = min(lo, t); hi = max(hi, t);
         }
     }
-    float c0 = covat(a, p);
-    float3 o = tm(load(a, p));
+    float c0 = float(cv[c0i.y * TW + c0i.x]);
+    float3 o = tm(load(a, int2(gid)));
     float3 res = o;
     if (nb >= 0.25f && wb > 0.0f) {
         b /= wb;
@@ -213,7 +238,8 @@ kernel void main_cs(constant A &a [[buffer(2)]], uint2 gid [[thread_position_in_
         if (len2 >= 1e-4f) {
             float e = saturate(dot(o - b, d) / len2);
             float delta = c0 - e;
-            res = clamp(o + (delta > 0.0f ? a.add : a.erase) * delta * d, lo, hi);
+            if (delta != 0.0f)
+                res = clamp(o + (delta > 0.0f ? a.add : a.erase) * delta * d, min(lo, o), max(hi, o));
         }
     }
     if (a.debug == 1u) res = mix(o, float3(0.47f, 0.0f, 0.47f), c0);
