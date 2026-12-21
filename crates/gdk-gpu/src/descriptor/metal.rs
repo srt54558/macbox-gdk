@@ -40,6 +40,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
+use gdk_shader::emit::{VIEW_RGB32, VIEW_SHIFT, VIEW_STRIDE_BITS};
 
 /// One entry, as the converter's runtime lays it out.
 #[repr(C)]
@@ -233,6 +234,9 @@ struct SlotMeta {
     /// Non-empty `(va, len)` if this slot holds a writable buffer UAV, used to
     /// gate GPU `ShadowTyped` invalidation to shadows overlapping live UAVs.
     buf_uav: Option<(u64, u64)>,
+    /// Bits of the slot's view-stride dword for a typed view read in place
+    /// (`VIEW_SHIFT`, `VIEW_RGB32`).
+    live_bits: u32,
     /// A view of a texture that follows its latest view (`MACBOX_TEX_FOLLOW_MIN`):
     /// its levels, for the cache (`crate::follow_mip::pack_cached`); `None` otherwise.
     fmip: Option<u32>,
@@ -1985,7 +1989,8 @@ impl MetalHeap {
             [0; 4]
         };
         let stride_val = if self.strides.is_some() {
-            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
+            view.as_deref().map_or(0, |v| super::host::view_stride(v) & VIEW_STRIDE_BITS | super::host::view_kind(v))
+                | meta.live_bits
         } else {
             0
         };
@@ -4387,6 +4392,40 @@ fn shadow_typed_view(
     Ok(id)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests of the copies turn live views off on their thread.
+    static TEST_COPIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+struct CopiesForTest;
+
+#[cfg(test)]
+impl CopiesForTest {
+    fn new() -> Self {
+        TEST_COPIES.set(true);
+        CopiesForTest
+    }
+}
+
+#[cfg(test)]
+impl Drop for CopiesForTest {
+    fn drop(&mut self) {
+        TEST_COPIES.set(false);
+    }
+}
+
+/// Whether views Metal cannot make as they are read the memory itself
+/// (`crate::mac_switches::live_typed_views`).
+fn live_typed_views() -> bool {
+    #[cfg(test)]
+    if TEST_COPIES.get() {
+        return false;
+    }
+    crate::mac_switches::live_typed_views()
+}
+
 /// Queries the Windows VM state and protection at `address` for rare
 /// refusal diagnostics (never called on the hot path). Direct-mapped Metal
 /// physical reservations are backed by committed placeholder memory in Wine,
@@ -4422,6 +4461,12 @@ fn vm_state_at(address: u64) -> (&'static str, u32) {
 /// (`dxgi=6/7/8`) to `RGBA32`, clamps to the available contiguous wrap prefix,
 /// and shadows unaligned (`offset % 16 != 0`) typed SRVs so shaders read real
 /// data instead of zeros.
+///
+/// With [`live_typed_views`] neither needs a copy: shaders read RGB32 views as
+/// raw memory, and an unaligned view gets the texture buffer that starts at
+/// the 16-byte boundary before it, with the elements between in the slot's
+/// view-stride dword. Only a view that starts inside an element (or a dword,
+/// for RGB32) is still copied.
 fn typed_view(
     place: Option<crate::metal::memory::Place>,
     address: u64,
@@ -4498,6 +4543,10 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
+        if live_typed_views() && place.offset.is_multiple_of(4) {
+            meta.live_bits = VIEW_RGB32;
+            return stand_in(dxgi).ok_or(4);
+        }
         return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w), meta);
     }
     let format = format::pixel(pc);
@@ -4505,13 +4554,18 @@ fn typed_view(
         return Err(0);
     }
     let width = effective / bytes;
-    if place.offset % 16 != 0 {
+    let rem = place.offset % 16;
+    let shift = if live_typed_views() && rem.is_multiple_of(bytes) { rem / bytes } else { 0 };
+    let start = place.offset - shift * bytes;
+    if !start.is_multiple_of(16) {
         if unordered {
             return Err(2);
         }
         return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None, meta);
     }
-    let key = (place.handle, place.offset, width, format);
+    meta.live_bits = (shift as u32) << VIEW_SHIFT;
+    let texels = shift + width;
+    let key = (place.handle, start, texels, format);
     let shard = typed_shard(place.wrap_id);
     let frame = crate::frame::current();
     if let Some(tv) = shard
@@ -4535,7 +4589,7 @@ fn typed_view(
         meta.typed_view = Some(Arc::clone(tv));
         return Ok(id);
     }
-    let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
+    let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, start, texels, format, bytes)).ok_or(4usize)?;
     let tv = Arc::new(TypedView {
         view_handle: v.handle,
         buf_handle: 0,
@@ -4897,6 +4951,9 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         ..Default::default()
     }
 }
+
+#[cfg(test)]
+mod live_typed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6049,6 +6106,9 @@ mod tests {
         heap.sync_forgotten(handle, 16);
         // SAFETY: as above, after synchronous re-mirroring of the same record.
         let after = unsafe { heap.entries.read() };
+        let strides = heap.strides.as_ref().expect("the view-stride table");
+        // SAFETY: the table holds a dword per slot.
+        let raw = unsafe { strides.at.cast::<u32>().read() } & VIEW_RGB32 != 0;
         drop(heap);
         for i in (0..=pages).rev() {
             crate::metal::memory::unwrap(at + i * PAGE, 0);
@@ -6059,7 +6119,8 @@ mod tests {
         assert!(woken, "the missing page arrived without changing the descriptor");
         assert_eq!(after.metadata, full);
         assert_ne!(after.view, 0);
-        assert_ne!(after.view, stand_in(format).unwrap());
+        assert_eq!(raw, format == 6, "RGB32 is read as raw memory");
+        assert_eq!(after.view == stand_in(format).unwrap(), raw);
     }
 
     #[test]
@@ -6233,6 +6294,7 @@ mod tests {
     #[test]
     fn reactivated_cached_shadow_refreshes_writes_made_while_unbound() {
         let _sync_guard = enable_shadow_gpu_sync_for_test();
+        let _copies = CopiesForTest::new();
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let errors_before = m.errors();
         // SAFETY: a fresh allocation of ours.
@@ -6302,6 +6364,7 @@ mod tests {
     #[test]
     fn frame_refresh_carries_gpu_write_into_filled_shadow() {
         let _sync_guard = frame_shadow_sync_for_test();
+        let _copies = CopiesForTest::new();
         let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
         let errors_before = m.errors();
         // SAFETY: a fresh allocation of ours.

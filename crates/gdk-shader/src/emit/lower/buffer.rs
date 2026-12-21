@@ -68,6 +68,132 @@ impl Lower<'_> {
             .collect()
     }
 
+    /// Element `index` of a typed view of three 32-bit channels
+    /// ([`VIEW_RGB32`]) through raw handle `h`, as bits, with the fourth
+    /// channel a typed load gives. The end of the view is checked here: the
+    /// converter may leave its own checks out, and past the end the fourth
+    /// channel is 0 too.
+    fn rgb32_load(&mut self, h: V, index: V, integer: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let undef = self.s.m.undef(i32t);
+        let d = self
+            .s
+            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, undef]);
+        let size = self.s.m.extract(c, d, 0);
+        let bytes = self.s.m.i32(12);
+        let elements = self.s.m.bin(c, Bin::UDiv, size, bytes);
+        let inside = self.s.m.cmp(c, pred::IULT, index, elements);
+        let (int_one, float_one) = (self.s.m.i32(1), self.s.m.i32(1.0f32.to_bits()));
+        let one = self.s.m.select(c, integer, int_one, float_one);
+        let zero = self.s.m.i32(0);
+        let guarded = self.begin_guarded(Some(inside));
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Mul, index, bytes);
+        let (mask, align) = (self.s.m.i8((1u8 << count.min(3)) - 1), self.s.m.i32(4));
+        let r = self.raw_buffer_load(c, &[h, at, undef, mask, align]);
+        let channels: Vec<(V, V)> = (0..count)
+            .map(|k| {
+                if k == 3 {
+                    return (one, zero);
+                }
+                let x = self.s.m.extract(c, r, k);
+                (self.as_int(x), zero)
+            })
+            .collect();
+        self.end_guarded(guarded, &channels)
+    }
+
+    /// `count` channels, as bits, of element `index` of the typed view `src`
+    /// names, and whether the view's format is an integer one (where known).
+    /// `overloads`: an integer view is read through the `.i32` overload.
+    fn typed_load(
+        &mut self,
+        (site, src): (Site, &Source),
+        (uav, u): (bool, u32),
+        index: V,
+        count: u32,
+        overloads: bool,
+    ) -> Result<(Vec<V>, Option<V>), Why> {
+        let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
+        let word = match self.s.view_index.get(&h) {
+            Some(&at) => Some(self.view_word(at)),
+            None => None,
+        };
+        let integer = word.map(|word| self.integer_view(word).0);
+        let integer_h = match integer {
+            Some(_) if overloads => {
+                Some(self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?)
+            }
+            _ => None,
+        };
+        // An RGB32 view is never an unordered one.
+        let split = match (word, integer) {
+            (Some(word), Some(integer)) if self.x.mac.live_typed_views && !uav => {
+                let raw = self.handle(site, src, false, (11 | u, 0))?;
+                let c = self.cur;
+                let (bit, zero) = (self.s.m.i32(VIEW_RGB32), self.s.m.i32(0));
+                let rgb32 = self.s.m.bin(c, Bin::And, word, bit);
+                let rgb32 = self.s.m.cmp(c, pred::NE, rgb32, zero);
+                let [raw_block, typed_block, join] = [(); 3].map(|()| self.s.m.new_block());
+                self.s
+                    .m
+                    .terminate(c, Term::CondBr(rgb32, raw_block, typed_block));
+                self.cur = raw_block;
+                let channels = self.rgb32_load(raw, index, integer, count);
+                let end = self.cur;
+                self.s.m.terminate(end, Term::Br(join));
+                self.cur = typed_block;
+                Some((channels, end, join))
+            }
+            _ => None,
+        };
+        let element = match word {
+            Some(word) => self.typed_element(word, index),
+            None => index,
+        };
+        let channels = match (integer, integer_h) {
+            (Some(integer), Some(integer_h)) => {
+                self.typed_buffer_load(h, integer_h, element, integer, count)
+            }
+            _ => {
+                let c = self.cur;
+                let undef = self.s.m.undef(self.s.t.i32);
+                let r = self.s.op(
+                    c,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h, element, undef],
+                );
+                (0..count)
+                    .map(|ch| {
+                        let x = self.s.m.extract(c, r, ch);
+                        self.as_int(x)
+                    })
+                    .collect()
+            }
+        };
+        let Some((raw_channels, raw_end, join)) = split else {
+            return Ok((channels, integer));
+        };
+        let typed_end = self.cur;
+        self.s.m.terminate(typed_end, Term::Br(join));
+        self.cur = join;
+        let channels = raw_channels
+            .into_iter()
+            .zip(channels)
+            .map(|(raw, typed)| {
+                let phi = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(phi, vec![(raw, raw_end), (typed, typed_end)]);
+                phi
+            })
+            .collect();
+        Ok((channels, integer))
+    }
+
     /// `channels` channels of the element at byte `off` of raw buffer `h`,
     /// converted from the GFX10 buffer format `format` as the hardware's
     /// typed loads do (channels past the format's read 0, 0, 0, 1).
@@ -518,6 +644,7 @@ impl Lower<'_> {
                     let by_four = self.s.m.cmp(c, pred::EQ, stride, four);
                     let is_typed = self.s.m.bin(c, Bin::And, int, by_four);
                     let element = self.s.m.bin(c, Bin::LShr, byte, two);
+                    let element = self.typed_element(word, element);
                     Some((is_typed, signed, element))
                 } else {
                     None
@@ -609,13 +736,16 @@ impl Lower<'_> {
             } else {
                 None
             };
+            let view = typed_h
+                .and_then(|h| self.s.view_index.get(&h).copied())
+                .map(|at| self.view_word(at));
             if d16 {
                 // d16 data is f16 for float and normalized formats, widened
                 // for the 32-bit float store; for integer formats (the view's
                 // kind, from the view-stride table) the 16-bit integer, zero-
                 // or sign-extended (stored through the float-typed handle as
                 // loads read: see there).
-                let integer = typed_h.and_then(|h| self.integer_view(h));
+                let integer = view.map(|word| self.integer_view(word));
                 let c = self.cur;
                 let mut wide = Vec::new();
                 for k in 0..count {
@@ -661,7 +791,12 @@ impl Lower<'_> {
                 } else {
                     (element, self.s.m.i32(0))
                 };
-                let integer = self.integer_view(h).map(|(integer, _)| integer);
+                let integer = view.map(|word| self.integer_view(word).0);
+                // The marks above are of the view's own elements.
+                let element = match view {
+                    Some(word) => self.typed_element(word, element),
+                    None => element,
+                };
                 let integer_h = if integer.is_some() {
                     Some(self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?)
                 } else {
@@ -738,7 +873,11 @@ impl Lower<'_> {
                 let h = typed_h.ok_or("a typed buffer store")?;
                 let element = index.unwrap_or(self.s.m.i32(0));
                 args.push(h);
-                args.extend([element, iu]);
+                let shifted = match view {
+                    Some(word) => self.typed_element(word, element),
+                    None => element,
+                };
+                args.extend([shifted, iu]);
                 for x in vals {
                     args.push(self.as_float(x));
                 }
@@ -854,27 +993,8 @@ impl Lower<'_> {
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            let xs = if let Some((integer, _)) = self.integer_view(h) {
-                let integer_h = self.handle(site, src, false, (10 | u, TYPED_I32_PROPS))?;
-                self.typed_buffer_load(h, integer_h, index, integer, count)
-            } else {
-                let r = self.s.op(
-                    self.cur,
-                    "bufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    68,
-                    &[h, index, iu],
-                );
-                (0..count)
-                    .map(|ch| {
-                        let x = self.s.m.extract(self.cur, r, ch);
-                        self.as_int(x)
-                    })
-                    .collect()
-            };
+            let (xs, _) = self.typed_load((site, src), (uav, u), index, count, true)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -883,29 +1003,19 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        let mut typed_h = None;
-        let r = if typed {
+        let (channels, integer) = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
             }
             if uav {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
-            let h = self.handle(site, src, false, (10 | u, TYPED_F32_PROPS))?;
-            typed_h = Some(h);
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
-                c,
-                "bufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                68,
-                &[h, index, iu],
-            )
+            self.typed_load((site, src), (uav, u), index, count, false)?
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
-            match index {
+            let r = match index {
                 Some(index) => {
                     let stride = Self::structured_stride(used)?;
                     let h = self.handle(site, src, false, (12 | u, stride))?;
@@ -917,7 +1027,15 @@ impl Lower<'_> {
                         self.raw_view(site, src, off, bytes, (11 | u, 0), false, coherent, guard)?;
                     self.raw_buffer_load(self.cur, &[h, off, iu, mask, align])
                 }
-            }
+            };
+            let c = self.cur;
+            let channels = (0..count)
+                .map(|k| {
+                    let x = self.s.m.extract(c, r, k);
+                    self.as_int(x)
+                })
+                .collect();
+            (channels, None)
         };
         let c = self.cur;
         let Some(Operand::Vector { reg, .. }) = *data else {
@@ -932,16 +1050,14 @@ impl Lower<'_> {
             // and written through the float-typed handle, so its channels' bits
             // travel as the driver passes a mismatched component type
             // (unchanged on the RX 6700 XT and WARP, `stride_tests`).
-            let integer = typed_h.and_then(|h| self.integer_view(h));
-            let c = self.cur;
             let k16 = self.s.m.i32(16);
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
-                    let f = self.s.m.extract(c, r, ch);
+                    let bits = channels[ch as usize];
+                    let f = self.as_float(bits);
                     let mut h = self.f32_to_f16(c, f);
-                    if let Some((int, _)) = integer {
-                        let bits = self.as_int(f);
+                    if let Some(int) = integer {
                         let low = self.s.m.i32(0xFFFF);
                         let low = self.s.m.bin(c, Bin::And, bits, low);
                         h = self.s.m.select(c, int, low, h);
@@ -958,9 +1074,7 @@ impl Lower<'_> {
             }
             return Ok(());
         }
-        for k in 0..count {
-            let x = self.s.m.extract(c, r, k);
-            let x = self.as_int(x);
+        for (k, x) in channels.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())

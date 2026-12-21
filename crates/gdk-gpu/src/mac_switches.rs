@@ -364,6 +364,23 @@ pub(crate) fn uav_size_level0_for(container: &[u8]) -> bool {
     *all || (!only.is_empty() && only.contains(&blake3::hash(container).to_hex()[..16].to_owned()))
 }
 
+/// Whether typed buffer views Metal cannot make at their own offset or in
+/// their own format (RGB32) read and write the memory itself, by bits of the
+/// view-stride table (`gdk_shader::emit::Options::live_typed_views`; after
+/// florida-driving-sim), instead of read-only copies. On by default on native
+/// Metal (`MACBOX_GPU=metal`); `MACBOX_METAL_LIVE_TYPED=0` brings the copies
+/// back.
+pub(crate) fn live_typed_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        metal_default()
+            && setting(
+                std::env::var("MACBOX_METAL_LIVE_TYPED").ok().as_deref(),
+                true,
+            )
+    })
+}
+
 fn metal_default() -> bool {
     #[cfg(windows)]
     {

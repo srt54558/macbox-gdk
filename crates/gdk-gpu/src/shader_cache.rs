@@ -620,6 +620,16 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    // And typed accesses that follow the view-stride table's shift and RGB32
+    // bits (`MACBOX_METAL_LIVE_TYPED`); off, nothing.
+    let key = if options.live_typed_views {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"live typed views");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the clean-up passes over each module (`MACBOX_SHADER_CLEAN=1`,
     // which of them); off, nothing.
     let key = if options.shader_clean != 0 {
@@ -867,6 +877,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         direct_msl: crate::pipeline::metal::wants_msl(),
         #[cfg(not(windows))]
         direct_msl: false,
+        live_typed_views: crate::mac_switches::live_typed_views(),
     }
 }
 
@@ -1670,6 +1681,16 @@ mod tests {
         let strict = gdk_shader::emit::Options { halves_uniform_strict: true, ..off };
         assert_ne!(translation_build(strict), translation_build(gdk_shader::emit::Options { halves_order: true, ..strict }));
         assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { halves_order: false, ..off }));
+    }
+
+    /// Live typed views (`Options::live_typed_views`) change translations,
+    /// so the cache keys on them; off, the key is the one without them.
+    #[test]
+    fn the_cache_keys_on_live_typed_views() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { live_typed_views: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(gdk_shader::emit::Options { live_typed_views: false, ..off }));
     }
 
     /// The float shortcuts (`Options::fast_math`) change translations, so

@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::UserData;
 use super::bitcode::{Attr, Bin, Cast, Module, Term, V, pred};
 use super::container::SigElement;
-use super::shader::{Shader, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, flags};
+use super::shader::{
+    Shader, VIEW_INTEGER, VIEW_RGB32, VIEW_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES,
+    flags,
+};
 use crate::ShaderError;
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Attribute, Barycentric, Elsewhere, Export, Input, Interp, Io, Target};
@@ -6083,12 +6086,26 @@ impl<'a> Lower<'a> {
         self.raw_dword(table, at)
     }
 
-    /// Whether the typed buffer view a handle names has an integer format,
-    /// and whether a signed one, from the view-stride table; `None` if the
-    /// handle's heap index is not known.
-    fn integer_view(&mut self, h: V) -> Option<(V, V)> {
-        let index = *self.s.view_index.get(&h)?;
-        let word = self.view_word(index);
+    /// Element `index` of the typed view behind `word` ([`Self::view_word`])
+    /// in the host's texture buffer, which may start before the view
+    /// ([`VIEW_SHIFT`]). An index the shift would wrap round to an element
+    /// before the view stays past its end.
+    fn typed_element(&mut self, word: V, index: V) -> V {
+        if !self.x.mac.live_typed_views {
+            return index;
+        }
+        let c = self.cur;
+        let (at, mask) = (self.s.m.i32(VIEW_SHIFT), self.s.m.i32(0xF));
+        let shift = self.s.m.bin(c, Bin::LShr, word, at);
+        let shift = self.s.m.bin(c, Bin::And, shift, mask);
+        let shifted = self.s.m.bin(c, Bin::Add, index, shift);
+        let wraps = self.s.m.cmp(c, pred::IULT, shifted, index);
+        self.s.m.select(c, wraps, index, shifted)
+    }
+
+    /// Whether the typed buffer view behind `word` ([`Self::view_word`]) has
+    /// an integer format, and whether a signed one.
+    fn integer_view(&mut self, word: V) -> (V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let [int, signed] = [VIEW_INTEGER, VIEW_SIGNED].map(|bit| {
@@ -6096,7 +6113,7 @@ impl<'a> Lower<'a> {
             let x = self.s.m.bin(c, Bin::And, word, bit);
             self.s.m.cmp(c, pred::NE, x, zero)
         });
-        Some((int, signed))
+        (int, signed)
     }
 
     /// A descriptor load from a table or heap whose dwords the program only

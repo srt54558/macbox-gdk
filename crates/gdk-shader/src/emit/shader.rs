@@ -67,10 +67,22 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// The root SRV slot (`t255` in [`ROOT_CBV_SPACE`], past every title root
 /// parameter) of the view-stride table: dword `i` is the byte stride of
 /// the buffer view at view-heap index `i` ([`VIEW_STRIDE_BITS`]), with
-/// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats.
+/// [`VIEW_INTEGER`] and [`VIEW_SIGNED`] for typed views of integer formats
+/// and, where the host uses them (`Options::live_typed_views`),
+/// [`VIEW_SHIFT_MASK`] and [`VIEW_RGB32`].
 pub const VIEW_STRIDES: u8 = 255;
 /// The bits of a view-stride table dword holding the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 24) - 1;
+/// Where a view-stride table dword holds how many elements (0 to 15) lie
+/// between the start of the host's texture buffer and a typed view that
+/// starts at an offset Metal takes no texture buffer at (after
+/// florida-driving-sim).
+pub const VIEW_SHIFT: u32 = 24;
+pub const VIEW_SHIFT_MASK: u32 = 0xF << VIEW_SHIFT;
+/// In a view-stride table dword: a typed view of three 32-bit channels, which
+/// Metal has no texture buffer of: read as raw memory, 12 bytes an element
+/// (after florida-driving-sim).
+pub const VIEW_RGB32: u32 = 1 << 28;
 /// In a view-stride table dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 32-bit accesses use the `.i32` overloads and whose
 /// 16-bit typed accesses (`_d16`) pass bits.

@@ -274,6 +274,9 @@ pub(crate) struct Mac {
     pub agx_fast_valu: u8,
     /// Metal source beside the DXIL (`emit::Options::direct_msl`).
     pub direct_msl: bool,
+    /// Typed accesses follow the view-stride table's element shift and RGB32
+    /// bit (`emit::Options::live_typed_views`).
+    pub live_typed_views: bool,
 }
 
 thread_local! {

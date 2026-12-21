@@ -384,7 +384,8 @@ pub use shader::{
     ATOMIC_LOCK_ROUNDS, ATOMIC_LOCK_SPINS, ATOMIC_LOCK_SPINS_DRAWN, ATOMIC_LOCKS, ATOMIC_LOCKS_AT,
     ATOMIC_LOCKS_GAVE_UP_AT, HEAP_SAMPLERS, HEAP_VIEWS, MEMORY_SPACE, NULL_BUFFER_VIEW,
     ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_MARK_NONE, VIEW_MARKS,
-    VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
+    VIEW_READS, VIEW_READS_VERIFY, VIEW_RGB32, VIEW_SHIFT, VIEW_SHIFT_MASK, VIEW_SIGNED,
+    VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
@@ -1174,6 +1175,11 @@ pub struct Options {
     /// which takes time to make and is several times the size of the DXIL.
     /// The DXIL is the same either way. The shader cache keys on it.
     pub direct_msl: bool,
+    /// Typed buffer accesses follow [`VIEW_SHIFT_MASK`] and [`VIEW_RGB32`] of
+    /// the view-stride table, so the host needs no copies for views Metal
+    /// cannot make in place. Only for a host that sets those bits. The shader
+    /// cache keys on it. Mac.
+    pub live_typed_views: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1808,6 +1814,7 @@ fn emit_form_with(
             mesh_exact: options.mesh_exact,
             agx_fast_valu: if options.fast_fp { options.agx_fast_valu } else { 0 },
             direct_msl: options.direct_msl,
+            live_typed_views: options.live_typed_views,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

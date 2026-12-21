@@ -51,6 +51,7 @@ const ORDER: Mac = Mac {
     mesh_exact: false,
     agx_fast_valu: 0,
     direct_msl: false,
+    live_typed_views: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.
