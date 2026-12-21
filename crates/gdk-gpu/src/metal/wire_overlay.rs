@@ -268,29 +268,29 @@ pub(crate) struct Target {
 
 /// A coverage target per overlay (`slot`), per output size; `format` an
 /// `MTLPixelFormat` (an `R16Float` coverage or a copy of the output).
-pub(crate) fn scratch(m: &Metal, slot: usize, format: u64, w: u32, h: u32) -> Option<Object> {
-    static TEX: [Mutex<Option<(u32, u32, u64, Object)>>; 4] = [const { Mutex::new(None) }; 4];
+pub(crate) fn scratch(m: &Metal, slot: usize, format: u64, w: u32, h: u32, samples: u64) -> Option<Object> {
+    static TEX: [Mutex<Option<(u32, u32, u64, u64, Object)>>; 4] = [const { Mutex::new(None) }; 4];
     let mut t = TEX[slot].lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((tw, th, tf, o)) = *t
-        && (tw, th, tf) == (w, h, format)
+    if let Some((tw, th, tf, ts, o)) = *t
+        && (tw, th, tf, ts) == (w, h, format, samples)
     {
         return Some(o);
     }
     let made = m.texture(TextureArgs {
-        kind: 2, // MTLTextureType2D
+        kind: if samples > 1 { 4 } else { 2 }, // MTLTextureType2DMultisample, 2D
         format,
         width: u64::from(w),
         height: u64::from(h),
         depth: 1,
         layers: 1,
         levels: 1,
-        samples: 1,
+        samples,
         usage: 1 | 4, // shader read, render target
         storage: 2,   // private
         ..Default::default()
     })?;
     // An older one may still be in flight: it stays (sizes rarely change).
-    *t = Some((w, h, format, made));
+    *t = Some((w, h, format, samples, made));
     Some(made)
 }
 
@@ -440,6 +440,9 @@ pub(crate) struct Coverage<'a> {
     pub(crate) fade: f32,
     /// 1 removes the upscaler's jitter, -1 adds it, 0 keeps it.
     pub(crate) jitter: f32,
+    /// The target's sample count (4: each draw covers 4 samples a pixel,
+    /// at full weight; `samples` then is one offset).
+    pub(crate) target_samples: u32,
 }
 
 /// Records `items` drawn into `c.target` at the output size, depth tested
@@ -454,6 +457,7 @@ pub(crate) fn coverage_pass(s: &mut Stream, t: &Target, items: &[Item], c: &Cove
     // The replay's viewport shift: the upscaler's output has no jitter.
     let shift = [-c.jitter * t.jitter[0] * sx, -c.jitter * t.jitter[1] * sy];
     let weight = 1.0 / c.samples.len() as f32;
+    let target_samples = c.target_samples.max(1);
     // struct WireArgs (metal-bridge.sh): depth, scale, offset, k, near,
     // fade, weight, flags.
     let mut frag = [0u8; 48];
@@ -468,7 +472,7 @@ pub(crate) fn coverage_pass(s: &mut Stream, t: &Target, items: &[Item], c: &Cove
     put_f32(&mut frag, 36, weight);
     put_u32(&mut frag, 40, u32::from(t.reversed));
     let clear = Attachment { texture: c.target.handle, level: 0, slice: 0, load: 1, store: 0 };
-    s.pass(&[(clear, [0.0; 4])], None, None, (ow, oh), 1, 1);
+    s.pass(&[(clear, [0.0; 4])], None, None, (ow, oh), target_samples, 1);
     let mut current = None;
     let mut draws = 0u64;
     let mut vps: Vec<[f32; 6]> = Vec::new();
@@ -524,9 +528,9 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
     if ow == 0 || oh == 0 {
         return None;
     }
-    let cov = scratch(m, 0, super::format::mtl::R16_FLOAT, ow, oh)?;
+    let cov = scratch(m, 0, super::format::mtl::R16_FLOAT, ow, oh, 1)?;
     let resolve = resolve_pipeline(m, packed)?;
-    let c = Coverage { target: cov, samples: &cfg.samples, bias: cfg.bias, fade: cfg.fade, jitter: cfg.jitter };
+    let c = Coverage { target: cov, samples: &cfg.samples, bias: cfg.bias, fade: cfg.fade, jitter: cfg.jitter, target_samples: 1 };
     let draws = coverage_pass(s, t, items, &c)?;
     // struct A (RESOLVE_MSL): cov, dst, size, gain, pad, color.
     let mut args = [0u8; 48];

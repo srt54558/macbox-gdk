@@ -738,16 +738,17 @@ impl Metal {
     /// blending, no depth, no indirect command buffers.
     #[cfg(all(test, macbox_dxc_metal))]
     pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
-        self.overlay_pipeline(first, mesh, topology, &[])
+        self.overlay_pipeline(first, mesh, topology, &[], 1)
     }
 
     /// [`Metal::wire_overlay_pipeline`] for a vertex program with an input
-    /// layout (`inputs`, as [`Metal::render_pipeline`] takes it).
-    pub(crate) fn overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64, inputs: &[VertexInput]) -> Result<Handle, String> {
+    /// layout (`inputs`, as [`Metal::render_pipeline`] takes it), drawing
+    /// into a target of `samples` samples (1 or 4).
+    pub(crate) fn overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64, inputs: &[VertexInput], samples: u64) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let targets = RenderTargets {
             colors: [format::mtl::R16_FLOAT, 0, 0, 0, 0, 0, 0, 0],
-            samples: 1,
+            samples,
             topology,
             blend: [blend_word(true, [one, one, 0], [one, one, 0], 15), 0, 0, 0, 0, 0, 0, 0],
             ..Default::default()
@@ -763,7 +764,7 @@ impl Metal {
             colors: targets.colors,
             depth: 0,
             stencil: 0,
-            samples: 1,
+            samples,
             alpha_to_coverage: 0,
             topology: targets.topology,
             blend: targets.blend,

@@ -7315,7 +7315,7 @@ fn an_overlay_pipeline_with_an_input_layout_reads_the_replayed_vertex_buffer() {
     let vertex = with_root_signature(DRAW_INPUT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
     let mut position = VertexInput { format: 29, ..Default::default() };
     position.name[..9].copy_from_slice(b"position0");
-    let pipeline = match m.overlay_pipeline(&vertex, false, 3, &[position]) {
+    let pipeline = match m.overlay_pipeline(&vertex, false, 3, &[position], 1) {
         Ok(h) => h,
         Err(e) if e.contains("MACBOX_MSC_LIB") => {
             println!("SKIPPED {name}: {e}");
@@ -7386,7 +7386,8 @@ fn an_overlay_pipeline_with_an_input_layout_reads_the_replayed_vertex_buffer() {
 /// gap every 4 rows), a grey smear on either side and a white background.
 /// The refinement darkens the gaps inside the strand toward the core,
 /// lightens the smear outside it, leaves the core and the background
-/// alone, and changes nothing where the scene is in front of the strand.
+/// alone, and changes nothing where the scene is in front of the strand;
+/// with a 4-sample coverage target (one draw) and with sub-pixel draws.
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colours() {
@@ -7395,14 +7396,6 @@ fn the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colour
     let Some(m) = bridge(name) else { return };
     let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
     let first = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
-    let pipeline = match m.overlay_pipeline(&first, true, 3, &[]) {
-        Ok(h) => h,
-        Err(e) if e.contains("MACBOX_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
-            return;
-        }
-        Err(e) => panic!("overlay pipeline: {e}"),
-    };
     const IN: u32 = 64;
     const OUT: u32 = 96;
     // Grey `x` (< 2) as RGB9E5 with exponent 16 (steps of 1/256).
@@ -7422,8 +7415,16 @@ fn the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colour
             1.0
         }
     };
-    let cfg = hair_overlay::Config::for_test();
-    for in_front in [false, true] {
+    for (msaa, in_front) in [(true, false), (true, true), (false, false)] {
+    let cfg = hair_overlay::Config::for_test(msaa);
+    let pipeline = match m.overlay_pipeline(&first, true, 3, &[], u64::from(cfg.target_samples)) {
+        Ok(h) => h,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("overlay pipeline: {e}"),
+    };
         let depth = m
             .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: IN.into(), height: IN.into(), usage: 1 | 4, storage: 2, ..Default::default() })
             .expect("depth");
@@ -7454,7 +7455,7 @@ fn the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colour
         let viewports = [[20.0, 0.0, 2.0, IN as f32, 0.0, 1.0]];
         let items = [wire_overlay::Item { pipeline, raster: Default::default(), viewports: &viewports, draw: &draw }];
         let draws = hair_overlay::record_with(&mut s, m, &target, &items, &cfg).expect("recorded");
-        assert_eq!(draws, 4, "the default 2x2 sub-pixel draws");
+        assert_eq!(draws, if msaa { 1 } else { 4 }, "one draw into 4 samples, or 2x2 sub-pixel draws");
         let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");
@@ -7479,10 +7480,9 @@ fn the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colour
                 }
             }
         }
-        for h in [depth.handle, dst.handle] {
+        for h in [depth.handle, dst.handle, pipeline] {
             m.release(h);
         }
     }
-    m.release(pipeline);
 }
 

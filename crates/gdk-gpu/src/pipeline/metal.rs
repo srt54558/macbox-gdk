@@ -551,7 +551,8 @@ impl MetalPipeline {
             return None;
         };
         let started = std::time::Instant::now();
-        let built = crate::metal::metal().map(|m| m.overlay_pipeline(&src.first, src.mesh, src.topology, &src.inputs));
+        let samples = if self.overlay_kind == Some(crate::metal::wire_overlay::Kind::Hair) { crate::metal::hair_overlay::target_samples() } else { 1 };
+        let built = crate::metal::metal().map(|m| m.overlay_pipeline(&src.first, src.mesh, src.topology, &src.inputs, samples));
         let h = match built {
             Some(Ok(h)) => {
                 tracing::warn!(

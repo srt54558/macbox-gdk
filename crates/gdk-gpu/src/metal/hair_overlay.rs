@@ -29,8 +29,10 @@
 //!   coverage a pixel moves where strands are missing.
 //! - `MACBOX_HAIR_OVERLAY_ERASE` (default 0.5): the same where the image
 //!   has more hair than the strands cover (smear); 0 only adds.
-//! - `MACBOX_HAIR_OVERLAY_SAMPLES=1|4|9` (default 4): draws per strand
-//!   draw at sub-pixel offsets.
+//! - `MACBOX_HAIR_OVERLAY_SAMPLES=1|4|9` (default 4): coverage samples per
+//!   pixel. 4 draws each strand draw once into a 4-sample target (the
+//!   strand geometry is the cost); 1 and 9 draw it at that many sub-pixel
+//!   offsets into a plain one (`MACBOX_HAIR_OVERLAY_MSAA=0` makes 4 that).
 //! - `MACBOX_HAIR_OVERLAY_GAIN` (default 1), `_THIN` (default 0): coverage
 //!   is `saturate((gain * c - thin) / (1 - thin))`; a thin > 0 narrows
 //!   strands that the title widens to a pixel of its own resolution.
@@ -56,6 +58,8 @@ pub(crate) struct Config {
     pub(crate) bias: f32,
     pub(crate) debug: u32,
     pub(crate) samples: Vec<(f32, f32)>,
+    /// The coverage target's sample count: 4 (one draw a strand draw) or 1.
+    pub(crate) target_samples: u32,
 }
 
 fn env_f32(name: &str) -> Option<f32> {
@@ -67,6 +71,7 @@ pub(crate) fn config() -> &'static Config {
     C.get_or_init(|| {
         let asked = std::env::var("MACBOX_HAIR_OVERLAY").is_ok_and(|v| v.trim() == "1");
         let n = std::env::var("MACBOX_HAIR_OVERLAY_SAMPLES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(4);
+        let msaa = (2..=4).contains(&n) && !std::env::var("MACBOX_HAIR_OVERLAY_MSAA").is_ok_and(|v| v.trim() == "0");
         let c = Config {
             on: asked && list().is_some(),
             strength: env_f32("MACBOX_HAIR_OVERLAY_STRENGTH").map_or(1.0, |v| v.clamp(0.0, 2.0)),
@@ -76,7 +81,8 @@ pub(crate) fn config() -> &'static Config {
             radius: std::env::var("MACBOX_HAIR_OVERLAY_RADIUS").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |r| r.clamp(1, 3)),
             bias: env_f32("MACBOX_HAIR_OVERLAY_BIAS").map_or(0.01, |b| b.clamp(0.0, 1.0)),
             debug: std::env::var("MACBOX_HAIR_OVERLAY_DEBUG").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(2),
-            samples: sample_offsets(n),
+            samples: sample_offsets(if msaa { 1 } else { n }),
+            target_samples: if msaa { 4 } else { 1 },
         };
         if asked && !c.on {
             tracing::warn!("metal: MACBOX_HAIR_OVERLAY=1 needs MACBOX_HAIR_OVERLAY_SHADERS (a local shader list); off");
@@ -88,7 +94,8 @@ pub(crate) fn config() -> &'static Config {
                 gain = c.gain,
                 thin = c.thin,
                 radius = c.radius,
-                samples = c.samples.len(),
+                samples = c.samples.len() as u32 * c.target_samples,
+                msaa = c.target_samples > 1,
                 bias = c.bias,
                 debug = c.debug,
                 "metal: hair overlay on (MACBOX_HAIR_OVERLAY): listed strand draws refine the upscaled image's edges"
@@ -96,6 +103,12 @@ pub(crate) fn config() -> &'static Config {
         }
         c
     })
+}
+
+/// The sample count of the hair coverage target (and of the listed
+/// pipelines' overlay variants).
+pub(crate) fn target_samples() -> u64 {
+    u64::from(config().target_samples)
 }
 
 /// `MACBOX_HAIR_OVERLAY_SHADERS`: the hair pipelines' list, read once.
@@ -121,7 +134,11 @@ const REFINE_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 struct A {
+#if COV_MS
+    texture2d_ms<half, access::read> cov;
+#else
     texture2d<half, access::read> cov;
+#endif
 #if DST_UINT
     texture2d<uint, access::read> src;
     texture2d<uint, access::read_write> dst;
@@ -165,7 +182,12 @@ static inline float3 load(constant A &a, int2 q) {
 }
 static inline float covat(constant A &a, int2 q) {
     q = clamp(q, int2(0), int2(a.size) - 1);
+#if COV_MS
+    float c = 0.25f * float(a.cov.read(uint2(q), 0).r + a.cov.read(uint2(q), 1).r + a.cov.read(uint2(q), 2).r + a.cov.read(uint2(q), 3).r);
+    c *= a.gain;
+#else
     float c = float(a.cov.read(uint2(q)).r) * a.gain;
+#endif
     return saturate((c - a.thin) / max(1.0f - a.thin, 1e-3f));
 }
 // 8x8 threads per group; the group's window (apron 3) is read once into
@@ -259,11 +281,11 @@ kernel void main_cs(constant A &a [[buffer(2)]], uint2 gid [[thread_position_in_
 "#;
 
 /// The refining compute pipeline, for an `R32Uint` (RGB9E5) or a float
-/// output.
-fn refine_pipeline(m: &Metal, packed: bool) -> Option<Handle> {
-    static P: [OnceLock<Option<Handle>>; 2] = [OnceLock::new(), OnceLock::new()];
-    *P[usize::from(packed)].get_or_init(|| {
-        let src = format!("#define DST_UINT {}\n{REFINE_MSL}", u8::from(packed));
+/// output, and a 4-sample (`ms`) or plain coverage target.
+fn refine_pipeline(m: &Metal, packed: bool, ms: bool) -> Option<Handle> {
+    static P: [OnceLock<Option<Handle>>; 4] = [const { OnceLock::new() }; 4];
+    *P[usize::from(packed) | usize::from(ms) << 1].get_or_init(|| {
+        let src = format!("#define DST_UINT {}\n#define COV_MS {}\n{REFINE_MSL}", u8::from(packed), u8::from(ms));
         match m.compute_pipeline_msl(&src, [8, 8, 1]) {
             Ok(p) => Some(p.handle),
             Err(e) => {
@@ -287,10 +309,11 @@ pub(crate) fn record_with(s: &mut Stream, m: &Metal, t: &Target, items: &[Item],
         return None;
     }
     let packed = t.dst_format == super::format::mtl::R32_UINT;
-    let cov = scratch(m, 1, super::format::mtl::R16_FLOAT, ow, oh)?;
-    let copy = scratch(m, 2, t.dst_format, ow, oh)?;
-    let refine = refine_pipeline(m, packed)?;
-    let c = Coverage { target: cov, samples: &cfg.samples, bias: cfg.bias, fade: 0.0, jitter: 1.0 };
+    let ms = cfg.target_samples > 1;
+    let cov = scratch(m, 1, super::format::mtl::R16_FLOAT, ow, oh, u64::from(cfg.target_samples))?;
+    let copy = scratch(m, 2, t.dst_format, ow, oh, 1)?;
+    let refine = refine_pipeline(m, packed, ms)?;
+    let c = Coverage { target: cov, samples: &cfg.samples, bias: cfg.bias, fade: 0.0, jitter: 1.0, target_samples: cfg.target_samples };
     let draws = coverage_pass(s, t, items, &c)?;
     // The window reads neighbours: from a copy of the output.
     s.copy_texture((t.dst_handle, 0, 0), [0; 3], [ow, oh, 1], (copy.handle, 0, 0), [0; 3]);
@@ -317,7 +340,8 @@ pub(crate) fn record_with(s: &mut Stream, m: &Metal, t: &Target, items: &[Item],
 #[cfg(all(test, macbox_dxc_metal))]
 impl Config {
     /// Default settings, for tests.
-    pub(crate) fn for_test() -> Config {
-        Config { on: true, strength: 1.0, erase: 0.5, gain: 1.0, thin: 0.0, radius: 2, bias: 0.01, debug: 0, samples: sample_offsets(4) }
+    pub(crate) fn for_test(msaa: bool) -> Config {
+        let (samples, target_samples) = if msaa { (sample_offsets(1), 4) } else { (sample_offsets(4), 1) };
+        Config { on: true, strength: 1.0, erase: 0.5, gain: 1.0, thin: 0.0, radius: 2, bias: 0.01, debug: 0, samples, target_samples }
     }
 }
