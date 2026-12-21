@@ -290,6 +290,8 @@ pub mod root;
 #[cfg(all(test, windows))]
 mod crosslane_tests;
 #[cfg(all(test, windows))]
+mod cube_array_tests;
+#[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(test)]
 mod descriptor_as_data_tests;

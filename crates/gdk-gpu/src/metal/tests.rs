@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 use super::*;
 
 #[cfg(macbox_dxc_metal)]
+mod cube_arrays;
 mod gpu_produced_indirect;
 mod heap_defer_tests;
 
