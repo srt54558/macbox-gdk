@@ -165,6 +165,8 @@ pub(crate) struct Segment {
     pub(crate) twin_uses: Vec<TwinUse>,
     /// What its commands name, kept alive until then.
     keep: Vec<Arc<MetalTexture>>,
+    /// Colour textures its commands write by name ([`Segment::written`]).
+    writes: Vec<Arc<MetalTexture>>,
     /// Shadowed typed-buffer SRVs synced by `K_SHADOW_SYNC` in this segment, kept alive until GPU completion.
     keep_shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
     /// True if any draw or compute dispatch in this segment uses a pipeline that
@@ -213,6 +215,19 @@ pub(crate) struct Segment {
 }
 
 impl Segment {
+    fn writes(&mut self, t: &Arc<MetalTexture>) {
+        if !self.writes.iter().rev().take(8).any(|w| Arc::ptr_eq(w, t)) {
+            self.writes.push(t.clone());
+        }
+    }
+
+    /// The textures its commands write by name; what shaders write through
+    /// descriptors is not among them, those name the current texture anyway.
+    pub(crate) fn written(&self) -> impl Iterator<Item = &Arc<MetalTexture>> {
+        let depth = self.twin_uses.iter().filter(|u| u.last.is_some()).map(|u| &u.depth);
+        self.writes.iter().chain(depth)
+    }
+
     /// Expands any recorded rectangle-list input-layout vertex buffers and fills
     /// any unwrapped buffer-to-texture staging uploads from live title memory
     /// before submission.
@@ -2419,6 +2434,7 @@ impl Recording {
             layers = layers.min(eff_layers);
             t.written.store(crate::frame::current(), Ordering::Relaxed);
             crate::metal::texture::note_target(&t);
+            self.current.writes(&t);
             if fg_on {
                 fg_colors.push(fg_target(&a, &t, dims));
             }
@@ -3344,6 +3360,7 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
         r.current.stream.spatial_upscale(source.handle, target.handle, input, output);
         r.current.stream.barrier();
         target.gpu_wrote();
+        r.current.writes(&target);
         r.undiscard(target.handle);
         r.current.keep.extend([source, target]);
         r.note_texback(dst);
@@ -3434,6 +3451,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         );
         r.current.stream.barrier();
         target.gpu_wrote();
+        r.current.writes(&target);
         r.undiscard(target.handle);
         r.current.keep.push(color);
         if let Some(d) = depth { r.current.keep.push(d); }
@@ -4646,6 +4664,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, false) {
             t.written.store(crate::frame::current(), Ordering::Relaxed);
             crate::metal::texture::note_target(&t);
+            r.current.writes(&t);
             r.note_texback(record.resource);
             let full_clear = rects.is_empty()
                 || (rects.len() == 1
@@ -4754,6 +4773,7 @@ extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, st
         if let Some((a, t, size, slice_count, view_format)) = attachment(&record, true) {
             t.written.store(crate::frame::current(), Ordering::Relaxed);
             crate::metal::texture::note_target(&t);
+            r.current.writes(&t);
             r.note_texback(record.resource);
             if !rects.is_empty()
                 && !(rects.len() == 1
@@ -5386,6 +5406,7 @@ impl Recording {
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
+                    self.current.writes(&to);
                     self.undiscard(to.handle);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -5420,6 +5441,7 @@ impl Recording {
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
                     s.barrier();
                     to.gpu_wrote();
+                    self.current.writes(&to);
                     self.undiscard(to.handle);
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
@@ -5478,6 +5500,7 @@ impl Recording {
                     s.barrier();
                 }
                 to.gpu_wrote();
+                self.current.writes(&to);
                 self.undiscard(to.handle);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
@@ -5541,6 +5564,7 @@ impl Recording {
                     });
                 }
                 to.gpu_wrote();
+                self.current.writes(&to);
                 self.undiscard(to.handle);
                 self.current.keep.push(to);
                 true
@@ -5668,6 +5692,7 @@ impl Recording {
             self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
         }
         to.gpu_wrote();
+        self.current.writes(&to);
         self.undiscard(to.handle);
         self.note_texback(dst);
         let s = &mut self.current.stream;
@@ -5848,6 +5873,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         r.end_pass();
         r.flush_compute_wave();
         crate::metal::texture::note_unordered(&t);
+        r.current.writes(&t);
         r.note_texback(resource);
         let all = |n: u32, of: u32| if n == u32::MAX || n == 0 { of } else { n };
         let (dxgi, dim, level, first_slice, slice_count, plane) = match desc {
@@ -6990,6 +7016,115 @@ mod tests {
         test_done(&st);
         fm::force_skip(None);
         fm::force(None);
+    }
+
+    /// Resources over one memory see one memory: a texture made anew for a
+    /// use its predecessor lacks holds what the GPU wrote before, whether the
+    /// list that writes it is submitted before or after.
+    #[test]
+    fn a_texture_made_anew_for_another_use_keeps_what_was_written() {
+        const RENDER_TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        const RGBA16_FLOAT: u32 = 10;
+        const RGBA16_UNORM: u32 = 11;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED a_texture_made_anew_for_another_use_keeps_what_was_written: no Metal bridge");
+            return;
+        };
+        const PITCH: u64 = 512;
+        const BYTES: usize = 512 * 64;
+        for (late, format) in [(false, RGBA16_FLOAT), (true, RGBA16_FLOAT), (false, RGBA16_UNORM), (true, RGBA16_UNORM)] {
+            let source = test_texture(64, 64, RGBA16_FLOAT, 0);
+            let (memory, desc) = texture_memory(source).expect("title memory");
+            let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+            // SAFETY: the texture's own memory, `size` bytes; nothing reads it yet.
+            unsafe { std::ptr::write_bytes(memory.cast_mut(), 0x3c, size) };
+            let target = crate::resource::test_texture_flags(64, 64, RGBA16_FLOAT, 0, RENDER_TARGET);
+            let old = crate::metal::texture::texture(target).expect("texture");
+            assert!(old.target && old.usage & 0x10 == 0, "a plain render target");
+            let mut r = Recording::default();
+            assert!(r.copy_region(&CopyLocation::whole(target), [0; 3], &CopyLocation::whole(source), None));
+            r.close();
+            let run = |segments: &[Arc<Segment>]| {
+                let segments = segments.iter().cloned().map(SubmittedSegment::new);
+                crate::metal::queue::execute_segments(std::ptr::null(), segments);
+            };
+            if !late {
+                run(&r.done);
+            }
+            let new = crate::metal::texture::alias(target, format, RENDER_TARGET | UNORDERED).expect("texture");
+            assert!(old.heir().is_some_and(|t| t.handle == new.handle), "made anew");
+            run(if late { &r.done } else { &[] });
+            crate::metal::memory::wait_for_gpu();
+            let seen = m.new_buffer(BYTES).expect("buffer");
+            let mut stream = Stream::default();
+            stream.download(new.handle, 0, 0, [0; 3], [64, 64, 1], seen.handle, 0, PITCH, BYTES as u64);
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            // SAFETY: a shared buffer of `BYTES`; the GPU has written it.
+            let bytes = unsafe { std::slice::from_raw_parts(seen.cpu as *const u8, BYTES) };
+            assert_eq!(bytes.iter().filter(|&&b| b != 0x3c).count(), 0, "late: {late}, format {format}");
+            m.release(seen.handle);
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    }
+
+    /// As above, for a depth target, and for a sampled texture with levels
+    /// that a later resource renders into.
+    #[test]
+    fn a_texture_made_anew_keeps_depth_and_every_level() {
+        const RENDER_TARGET: u32 = 1;
+        const DEPTH_STENCIL: u32 = 2;
+        const UNORDERED: u32 = 4;
+        const R32_FLOAT: u32 = 41;
+        const D32_FLOAT: u32 = 40;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED a_texture_made_anew_keeps_depth_and_every_level: no Metal bridge");
+            return;
+        };
+        const PITCH: u64 = 256;
+        const BYTES: usize = 256 * 64;
+        // One explicit layout, linear, where the uses would otherwise pick two.
+        let depth = crate::resource::test_texture_flags(64, 64, D32_FLOAT, 0, DEPTH_STENCIL);
+        let sampled = crate::resource::test_texture_mips(64, 64, R32_FLOAT, 1, 4);
+        for (resource, format, more, mips) in
+            [(depth, D32_FLOAT, DEPTH_STENCIL | UNORDERED, 1), (sampled, R32_FLOAT, RENDER_TARGET, 4)]
+        {
+            let old = crate::metal::texture::texture(resource).expect("texture");
+            let (from, to) = (m.new_buffer(BYTES).expect("buffer"), m.new_buffer(BYTES).expect("buffer"));
+            // SAFETY: shared buffers of `BYTES` the GPU does not use yet.
+            let source = unsafe { std::slice::from_raw_parts_mut(from.cpu as *mut u8, BYTES) };
+            for (i, texel) in source.chunks_exact_mut(4).enumerate() {
+                texel.copy_from_slice(&(i as f32 / 8192.0).to_ne_bytes());
+            }
+            let mut stream = Stream::default();
+            for level in 0..mips {
+                stream.upload(from.handle, 0, PITCH, BYTES as u64, old.handle, level, 0, [0; 3], [64 >> level, 64 >> level, 1]);
+            }
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            old.gpu_wrote();
+            let new = crate::metal::texture::alias(resource, format, more).expect("texture");
+            assert!(old.heir().is_some_and(|t| t.handle == new.handle), "made anew");
+            crate::metal::queue::execute_segments(std::ptr::null(), std::iter::empty());
+            crate::metal::memory::wait_for_gpu();
+            for level in 0..mips {
+                let side = 64usize >> level;
+                let mut stream = Stream::default();
+                stream.download(new.handle, level, 0, [0; 3], [side as u32, side as u32, 1], to.handle, 0, PITCH, BYTES as u64);
+                let serial = m.submit(&mut stream).expect("submit");
+                assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+                // SAFETY: as above; the GPU has written it.
+                let seen = unsafe { std::slice::from_raw_parts(to.cpu as *const u8, BYTES) };
+                for y in 0..side {
+                    let row = y * PITCH as usize..y * PITCH as usize + side * 4;
+                    assert_eq!(seen[row.clone()], source[row], "format {format}, level {level}, row {y}");
+                }
+            }
+            m.release(from.handle);
+            m.release(to.handle);
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     }
 
     #[test]

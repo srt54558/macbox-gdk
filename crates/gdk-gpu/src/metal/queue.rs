@@ -42,6 +42,8 @@ struct Owed {
     /// Shadowed typed-buffer SRVs refreshed by submission-order preludes, kept
     /// alive until the GPU finishes running this batch.
     shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
+    /// Textures that took over what a segment wrote into replaced ones.
+    carried: Vec<Arc<super::texture::MetalTexture>>,
 }
 
 impl Owed {
@@ -55,6 +57,7 @@ impl Owed {
         self.pins.extend_from(other.pins);
         self.staging.extend(other.staging);
         self.shadows.extend(other.shadows);
+        self.carried.extend(other.carried);
     }
 }
 
@@ -699,6 +702,18 @@ fn pump(s: &mut State) -> u32 {
                         );
                     }
                 }
+                // Recorded before a texture it writes was replaced: what it
+                // wrote belongs in the one that took its place.
+                let mut carry = super::Stream::default();
+                for t in segment.written() {
+                    if let Some(heir) = t.heir() {
+                        t.carry_to(&heir, &mut carry);
+                        o.carried.push(heir);
+                    }
+                }
+                if !carry.is_empty() {
+                    batch_words.extend_from_slice(carry.sealed());
+                }
                 any_commands = true;
             }
             o.segments.push(segment);
@@ -819,6 +834,10 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// `ExecuteCommandLists` on queue `queue`: the lists' segments, held in
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
+    execute_segments(queue, lists.iter().flat_map(|&list| crate::list::metal::segments(list)));
+}
+
+pub(crate) fn execute_segments(queue: This, segments: impl Iterator<Item = SubmittedSegment>) {
     workers();
     let timed = stats_timing_on();
     if timed {
@@ -844,14 +863,12 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     upload_viewed();
     let mut s = state();
     let mut cadence_frame = None;
-    for &list in lists {
-        for mut segment in crate::list::metal::segments(list) {
-            if segment.stream.has_dispatch_cadence() {
-                segment.cadence_frame = *cadence_frame.get_or_insert_with(crate::frame::current);
-            }
-            let waits = segment.waits.clone();
-            s.held.push(queue as usize, Item::Segment(segment, waits));
+    for mut segment in segments {
+        if segment.stream.has_dispatch_cadence() {
+            segment.cadence_frame = *cadence_frame.get_or_insert_with(crate::frame::current);
         }
+        let waits = segment.waits.clone();
+        s.held.push(queue as usize, Item::Segment(segment, waits));
     }
     pump(&mut s);
 }
@@ -926,7 +943,7 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() {
+    if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() && !super::texture::has_carries() {
         return;
     }
     if super::metal().is_none() {
@@ -934,7 +951,9 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let (staging, _building) = drain_uploads_into(full, frame, &mut uploads);
+    let carried = super::texture::carry_replaced(&mut uploads);
+    let (mut staging, _building) = drain_uploads_into(full, frame, &mut uploads);
+    staging.extend(carried);
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {

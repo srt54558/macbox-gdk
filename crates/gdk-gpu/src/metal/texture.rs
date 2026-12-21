@@ -185,6 +185,9 @@ pub(crate) struct MetalTexture {
     evicted: AtomicBool,
     /// Same cache key, different texture. Distinct from releasing its memory.
     pub(crate) replaced: AtomicBool,
+    /// The texture that took over its contents when it was replaced: what
+    /// lists recorded before then still write here is carried there.
+    heir: OnceLock<std::sync::Weak<MetalTexture>>,
 }
 
 // Resolution may hold a descriptor stripe. Let the next heap sync visit
@@ -2476,6 +2479,15 @@ pub(crate) fn existing(resource: This) -> Option<Arc<MetalTexture>> {
     existing_of(memory as usize, &desc)
 }
 
+/// The Metal texture of another resource over `resource`'s memory, of the
+/// same size, in DXGI format `format` with D3D12 `flags`.
+#[cfg(test)]
+pub(crate) fn alias(resource: This, format: u32, flags: u32) -> Option<Arc<MetalTexture>> {
+    let (memory, mut desc) = crate::resource::texture_memory(resource)?;
+    (desc.format, desc.flags) = (format, flags);
+    texture_of(memory as usize, &desc, 0)
+}
+
 /// Read-only lookup counterpart to [`texture_for_srv`]: returns an already-
 /// allocated Metal texture matching `resource` (and `dxgi` when view-incompatible),
 /// without allocating a new `MTLTexture`.
@@ -2678,8 +2690,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         // a texture's usage when it is made: a resource rendering into it
         // or writing it in shaders where an earlier one did not needs one
         // made with that usage too (rendering into one without faulted the
-        // GPU). Its contents are the title's to set first, as for any
-        // resource placed over others' memory.
+        // GPU). The memory, and so its contents, stay the same on the
+        // console: they are carried over (`carry_replaced`).
         if needed & !t.usage == 0 && !needs_mip_promotion(t, min_mip) {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
                 found_skipped(t, crate::follow_mip::Found::Alias);
@@ -2706,6 +2718,12 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
             .ok();
         old.evicted.store(true, Ordering::Release);
         old.replaced.store(true, Ordering::Release);
+        // Queued under the shard's lock: no list can name `t` before.
+        if t.target && (old.pinned() || old.tried.load(Ordering::Relaxed)) {
+            let _ = old.heir.set(Arc::downgrade(&t));
+            CARRIES.lock().unwrap_or_else(|e| e.into_inner()).push((old.clone(), t.clone()));
+            HAS_CARRIES.store(true, Ordering::Release);
+        }
         REPLACEMENT_EPOCH.fetch_add(1, Ordering::Release);
         static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
         if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -2738,6 +2756,31 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
         crate::descriptor::metal::wake_lazy_target(memory);
     }
     Some(t)
+}
+
+/// Replaced textures and the ones that took their place, whose contents the
+/// next submission carries over ([`carry_replaced`]).
+static CARRIES: Mutex<Vec<(Arc<MetalTexture>, Arc<MetalTexture>)>> = Mutex::new(Vec::new());
+static HAS_CARRIES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_carries() -> bool {
+    HAS_CARRIES.load(Ordering::Acquire)
+}
+
+/// Records the copies of replaced textures' contents into those that took
+/// their place; what to keep until the GPU has run them.
+pub(crate) fn carry_replaced(stream: &mut Stream) -> Option<Staging> {
+    if !HAS_CARRIES.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let carries = std::mem::take(&mut *CARRIES.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut textures = Vec::with_capacity(2 * carries.len());
+    // In order: a texture replaced twice passes its contents on twice.
+    for (old, new) in carries {
+        old.carry_to(&new, stream);
+        textures.extend([old, new]);
+    }
+    (!textures.is_empty()).then_some(Staging { _chunks: Vec::new(), _late: None, _pins: Vec::new(), _textures: textures })
 }
 
 /// Textures replaced by one with more usage (heap slots may still name them).
@@ -3002,6 +3045,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
         written: AtomicU64::new(u64::MAX),
         evicted: AtomicBool::new(false),
         replaced: AtomicBool::new(false),
+        heir: OnceLock::new(),
     })
 }
 
@@ -3326,6 +3370,7 @@ impl StagingBatch {
             _chunks: self.done,
             _late: None,
             _pins: self.pins,
+            _textures: Vec::new(),
         })
     }
 }
@@ -3337,6 +3382,7 @@ pub(crate) struct Staging {
     _chunks: Vec<StagingChunk>,
     _late: Option<crate::descriptor::metal::Published>,
     _pins: Vec<super::memory::Pins>,
+    _textures: Vec<Arc<MetalTexture>>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
@@ -3348,7 +3394,7 @@ unsafe impl Sync for Staging {}
 pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
     let raw = chunk.raw();
-    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None, _pins: Vec::new() }))
+    Some((raw.handle, raw.at, Staging { _chunks: vec![chunk], _late: None, _pins: Vec::new(), _textures: Vec::new() }))
 }
 
 impl Staging {
@@ -3952,6 +3998,52 @@ impl MetalTexture {
         Some(v)
     }
 
+    /// The texture now holding this one's contents, if it was replaced.
+    pub(crate) fn heir(&self) -> Option<Arc<MetalTexture>> {
+        let mut heir = self.heir.get()?.upgrade()?;
+        while let Some(next) = heir.heir.get().and_then(std::sync::Weak::upgrade) {
+            heir = next;
+        }
+        Some(heir)
+    }
+
+    /// Records the copy of every level and slice into `to`, a texture of the
+    /// same memory. False where Metal cannot copy between their formats.
+    pub(crate) fn carry_to(&self, to: &MetalTexture, stream: &mut Stream) -> bool {
+        let slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers.max(1) };
+        let whole = |t: &MetalTexture, format| t.view((format, t.kind, 0, t.mips, 0, slices, 0)).map(|v| v.handle);
+        // Metal copies between equal formats only; the bytes are the same.
+        let pair = if self.format == to.format {
+            Some((self.handle, to.handle))
+        } else if to.usage & 0x10 != 0 {
+            whole(to, self.format).map(|v| (self.handle, v))
+        } else if self.usage & 0x10 != 0 {
+            whole(self, to.format).map(|v| (v, to.handle))
+        } else {
+            None
+        };
+        let Some((source, target)) = pair else {
+            return false;
+        };
+        stream.barrier();
+        if let Some(newer) = self.twin_newer()
+            && newer.load(Ordering::Relaxed) == TWIN
+        {
+            self.record_twin_sync(true, stream);
+            newer.store(BOTH, Ordering::Relaxed);
+            stream.barrier();
+        }
+        for level in self.base_mip.max(to.base_mip)..self.mips.min(to.mips) {
+            let depth = if self.kind == kind::THREE { (self.depth_or_layers >> level).max(1) } else { 1 };
+            let size = [(self.width >> level).max(1), (self.height >> level).max(1), depth];
+            for slice in 0..slices {
+                stream.copy_texture((source, level - self.base_mip, slice), [0; 3], size, (target, level - to.base_mip, slice), [0; 3]);
+            }
+        }
+        stream.barrier();
+        true
+    }
+
     /// Lazily creates a compute-writable twin (colour textures for the depth
     /// and optional stencil planes) so compute UAV writes of 16-bit/32-bit
     /// depth and 8-bit stencil can be converted cleanly into this depth texture.
@@ -4057,6 +4149,7 @@ impl MetalTexture {
                         written: AtomicU64::new(u64::MAX),
                         evicted: AtomicBool::new(false),
                         replaced: AtomicBool::new(false),
+                        heir: OnceLock::new(),
                     }));
                 }
                 if reused < planes.len() {
