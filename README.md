@@ -297,7 +297,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_FAULT_TRACKING` | `0`, `1` | `1` (macOS 27+) | Enable page-guard write tracking for title memory. |
 | `MACBOX_HOT_OPEN` | `0`, `2`..`64` | `2` | Leave hot repeatedly-written pages unguarded temporarily to cut fault overhead. |
 | `MACBOX_NMT_PAGES` | `0`, `1`, `copies,views` | `1` | Staged-copy page-guarding rules to reduce streaming write faults. |
-| `MACBOX_TEXTURE_BACK` | `0`, `1`, `spec` | `1` | GPU-to-CPU tiled texture copy-back (includes `256x256 R32_FLOAT` `SW_64KB_R_X` heightmaps). |
+| `MACBOX_TEXTURE_BACK` | `0`, `1`, `spec` | `1` | GPU-to-CPU tiled texture copy-back (render targets, `SW_64KB_R_X`, included). |
 | `MACBOX_DSTORAGE_WORKERS` | integer | `6` | Async DirectStorage I/O & decompression worker threads. |
 | `MACBOX_DSTORAGE_ORDER` / `MACBOX_DSTORAGE_OPTIONS` | `0`, `1` | `1` | Preserve DirectStorage enqueue order and queue submission options. |
 | `MACBOX_CACHE_DIR` | path | `~/Library/Caches/macbox-gdk/cache` | Translated shader cache root (stale hash folders auto-pruned on startup). |

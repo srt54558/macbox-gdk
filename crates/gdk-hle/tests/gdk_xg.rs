@@ -287,8 +287,8 @@ fn name(d: &ResourceDesc) -> String {
 /// Differences our shortcuts explain, by the description they come from:
 /// we make no compression metadata planes (CMASK for targets, HTILE for
 /// depth: the SDK's sizes, alignments and later planes' offsets differ for
-/// those), and we cannot copy the XOR and tiled-resource 64 KiB modes on
-/// the CPU (`gdk_formats::texture`, `Error::Unsupported`).
+/// those), and of the XOR and tiled-resource 64 KiB modes we copy only
+/// single-sampled 2D render targets on the CPU (`gdk_formats::texture`, `Error::Unsupported`).
 fn known(d: &ResourceDesc, kind: &str) -> bool {
     let metadata = d.flags & (RT | DS) != 0
         && (kind.starts_with("resource size")

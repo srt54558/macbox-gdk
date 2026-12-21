@@ -1821,14 +1821,10 @@ pub(crate) fn title_texture(this: This) -> Option<(texture::Layout, usize, usize
     };
     let mut layout = plane.layout.clone();
     let size = usize::try_from(t.size).ok()?;
-    // The ocean's height map (R32_FLOAT, 256x256, SW_64KB_R_X) at a 64 KiB
-    // boundary is addressed with the console's pipes and packers.
-    const R32_FLOAT: u32 = 41;
-    if r.desc.format == R32_FLOAT && (r.data() as usize).is_multiple_of(65536) {
-        layout.configure_render_xor(match crate::console::current() {
-            crate::console::Console::SeriesS => texture::RenderPipeConfig::Pipes8Packers4,
-            crate::console::Console::SeriesX => texture::RenderPipeConfig::Pipes32Packers8,
-        });
+    // A render target at a 64 KiB boundary is addressed with the console's
+    // pipes and packers.
+    if (r.data() as usize).is_multiple_of(65536) {
+        layout.configure_render_xor(crate::console::current().render_pipes());
     }
     let room = match r.backing {
         Backing::Committed(ref memory) => Some(memory.layout.size()),
@@ -4718,6 +4714,92 @@ mod tests {
             })
             .count();
         assert_eq!(stale, 0, "texels the GPU wrote after the CPU are not in title memory");
+    }
+
+    /// A render target the title maps to read it (small ones the GPU meters
+    /// into, say) has what the GPU wrote in title memory, in the console's
+    /// render layout, for every element size, with mips and slices.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_map_of_a_render_target_sees_what_the_gpu_wrote() {
+        const RENDER_TARGET: u32 = 1;
+        let Some(m) = crate::metal::metal() else {
+            eprintln!("SKIPPED a_read_map_of_a_render_target_sees_what_the_gpu_wrote: no Metal bridge");
+            return;
+        };
+        crate::texback::force(true);
+        let null = std::ptr::null();
+        let h = heap(1 << 22);
+        // (format, bytes an element, width, height, slices, mips)
+        let cases = [
+            (10u32, 8usize, 1u32, 1u32, 1u16, 1u16),
+            (10, 8, 64, 64, 1, 1),
+            (28, 4, 130, 70, 1, 1),
+            (41, 4, 256, 256, 1, 1),
+            (61, 1, 300, 40, 1, 1),
+            (54, 2, 64, 64, 2, 3),
+            (2, 16, 64, 64, 1, 1),
+        ];
+        let mut wrong = Vec::new();
+        for (format, n, width, height, slices, mips) in cases {
+            let desc = ResourceDesc {
+                flags: RENDER_TARGET,
+                depth_or_array_size: slices,
+                ..texture(width.into(), height, format, mips)
+            };
+            let mut r = null;
+            assert_eq!(create_placed(null, h, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut r), S_OK);
+            let (layout, at, size) = title_texture(r).expect("one plane inside its memory");
+            // SAFETY: the texture's title memory, inside our heap.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 0xcd, size) };
+            let mt = crate::metal::texture::texture(r).expect("Metal texture");
+            let pitch = (width as usize * n).next_multiple_of(256);
+            let image = pitch * height as usize;
+            let src = m.new_buffer(image * usize::from(slices * mips)).expect("staging");
+            let byte = |sub: usize, x: usize, y: usize| (1 + sub * 41 + y * 13 + x * 3) as u8 & 0x3f;
+            let mut stream = crate::metal::Stream::default();
+            for sub in 0..usize::from(slices * mips) {
+                let (mip, slice) = (sub as u32 % u32::from(mips), sub as u32 / u32::from(mips));
+                let (w, h) = ((width >> mip).max(1), (height >> mip).max(1));
+                for y in 0..h as usize {
+                    for x in 0..w as usize * n {
+                        // SAFETY: inside `src`, `image` bytes a subresource.
+                        unsafe { *((src.cpu + sub * image + y * pitch + x) as *mut u8) = byte(sub, x, y) };
+                    }
+                }
+                let from = (sub * image) as u64;
+                stream.upload(src.handle, from, pitch as u64, image as u64, mt.handle, mip, slice, [0, 0, 0], [w, h, 1]);
+            }
+            mt.gpu_wrote();
+            let serial = m.submit(&mut stream).expect("submit");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+
+            let mut out = std::ptr::null_mut();
+            assert_eq!(map(r, 0, null.cast(), &mut out), S_OK);
+            // SAFETY: the read map covers this texture's `size` bytes.
+            let seen = unsafe { std::slice::from_raw_parts(out, size) }.to_vec();
+            unmap(r, 0, std::ptr::null());
+            let mut stale = 0;
+            for sub in 0..usize::from(slices * mips) {
+                let (mip, slice) = (sub as u32 % u32::from(mips), sub as u32 / u32::from(mips));
+                for y in 0..(height >> mip).max(1) {
+                    for x in 0..(width >> mip).max(1) {
+                        let want: Vec<u8> = (0..n).map(|b| byte(sub, x as usize * n + b, y as usize)).collect();
+                        let same = layout.offset(mip, x, y, slice).is_ok_and(|t| seen[t as usize..t as usize + n] == want);
+                        stale += u32::from(!same);
+                    }
+                }
+            }
+            if stale != 0 {
+                wrong.push(format!("format {format} {width}x{height}x{slices}, {mips} mips: {stale} texels"));
+            }
+            m.release(src.handle);
+            drop(mt);
+            assert_eq!(slot::<Release>(r, 0x10)(r), 0);
+        }
+        crate::texback::force(false);
+        assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+        assert!(wrong.is_empty(), "not in title memory: {wrong:#?}");
     }
 
     /// A texture the GPU wrote before the title first maps it to read it

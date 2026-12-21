@@ -3,6 +3,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gdk_formats::texture::RenderPipeConfig;
+
 const GIB: usize = 1 << 30;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -31,6 +33,14 @@ impl Console {
         match self {
             Console::SeriesX => 52,
             Console::SeriesS => 20,
+        }
+    }
+
+    /// The pipes and packers a render target's layout goes by.
+    pub const fn render_pipes(self) -> RenderPipeConfig {
+        match self {
+            Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+            Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
         }
     }
 

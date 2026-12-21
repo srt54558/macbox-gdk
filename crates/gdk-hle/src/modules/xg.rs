@@ -107,10 +107,13 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
-    let Some(texture) = texture(&desc) else {
+    let Some(mut texture) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
     };
+    for plane in &mut texture.planes {
+        plane.layout.configure_render_xor(gdk_gpu::console::current().render_pipes());
+    }
     tracing::debug!(
         width = desc.width,
         height = desc.height,
@@ -760,6 +763,32 @@ mod tests {
             E_FAIL
         );
         assert_eq!(release(c), 0);
+    }
+
+    /// A render target's subresource goes in and comes out: a title that
+    /// maps one to read it copies its rows out with this library.
+    #[test]
+    fn a_render_target_copies_both_ways() {
+        type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        type From =
+            extern "system" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let mut d = desc(100, 60, 1, 10, 0x11b);
+        d.flags = ALLOW_RENDER_TARGET;
+        let c = create(&d);
+        // SAFETY: plain data, filled by the call.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        assert_eq!(slot::<extern "system" fn(This, *mut LayoutOut) -> HRESULT>(c, 2)(c, &mut *l), S_OK);
+        let row = 100 * 8;
+        let rows: Vec<u8> = (0..row * 60).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let mut tiled = vec![0u8; l.size as usize];
+        let into = slot::<Into>(c, 8);
+        assert_eq!(into(c, tiled.as_mut_ptr(), 0, 0, rows.as_ptr(), row, row * 60), S_OK);
+        assert_ne!(tiled[..rows.len()], rows, "tiled, not rows");
+        let mut back = vec![0u8; rows.len()];
+        let from = slot::<From>(c, 9);
+        assert_eq!(from(c, back.as_mut_ptr(), 0, 0, 0, tiled.as_ptr(), row, row * 60), S_OK);
+        assert_eq!(back, rows);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
     }
 
     #[test]
