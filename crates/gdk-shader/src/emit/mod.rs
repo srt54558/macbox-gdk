@@ -25,7 +25,8 @@
 //!   position in [`HostShader::samplers`] (the console sampler words) and
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
 //!   sampler description). Comparison sampling (added): an
-//!   immediate sampler it uses has a comparison filter there (bit 0x80);
+//!   immediate sampler it uses has a comparison filter there (0x80 in bits
+//!   7-8, in place of its own minimum or maximum);
 //!   a heap sampler it uses must be a comparison sampler on the host. One
 //!   of two immediate samplers chosen by uniform control flow takes two
 //!   entries; the sampling runs with both and the result is chosen.
@@ -1830,11 +1831,11 @@ fn emit_form_with(
             .iter()
             .enumerate()
             .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
                 if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
+                    StaticSampler::comparing(w)
+                } else {
+                    StaticSampler::from_words(w)
                 }
-                s
             })
             .collect(),
         samplers: l.samplers,

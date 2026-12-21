@@ -83,6 +83,17 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// Decodes sampler words for an instruction that compares.
+    ///
+    /// Filter bits 7-8 hold one of plain, comparison, minimum and maximum, so
+    /// comparison replaces the sampler's own reduction: setting only bit 7 on
+    /// a minimum sampler (0x100) would name a maximum (0x180).
+    pub fn comparing(words: [u32; 4]) -> Self {
+        let mut sampler = Self::from_words(words);
+        sampler.filter = sampler.filter & !0x180 | 0x80;
+        sampler
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +226,22 @@ mod tests {
 
         let linear_mip = StaticSampler::from_words([0, w1, 2 << 26, 0]);
         assert_eq!(linear_mip.filter, 1);
+    }
+
+    #[test]
+    fn a_comparison_replaces_the_samplers_reduction() {
+        let trilinear = 1 << 20 | 1 << 22 | 2 << 26;
+        let anisotropic = 2 << 20 | 2 << 22 | 2 << 26;
+        for (reduction, plain) in [(0, 0), (1, 0x100), (2, 0x180)] {
+            for (word, low) in [(trilinear, 0x15), (anisotropic, 0x55)] {
+                let words = [reduction << 29, 0, word, 0];
+                assert_eq!(StaticSampler::from_words(words).filter, low | plain);
+                assert_eq!(
+                    StaticSampler::comparing(words).filter,
+                    low | 0x80,
+                    "reduction {reduction}"
+                );
+            }
+        }
     }
 }
