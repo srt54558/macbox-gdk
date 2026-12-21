@@ -189,6 +189,9 @@ struct State {
     /// The frame whose viewed textures were brought up to date.
     refreshed: u64,
     held: Held<SubmittedSegment>,
+    /// Overlay draws of executed segments, in submission order
+    /// (`crate::metal::wire_overlay`).
+    overlays: std::cell::RefCell<super::wire_overlay::Pending>,
 }
 
 /// Jobs handed from `execute` / `pump` / `upload_viewed` / `signal` to the
@@ -319,7 +322,8 @@ struct CompletionState {
     paid_seq: u64,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
+static STATE: Mutex<State> =
+    Mutex::new(State { refreshed: u64::MAX, held: Held::new(), overlays: std::cell::RefCell::new(super::wire_overlay::Pending::new()) });
 static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
@@ -562,7 +566,7 @@ fn pump(s: &mut State) -> u32 {
     if super::metal().is_none() {
         return 0;
     }
-    let State { held, .. } = s;
+    let State { held, overlays, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk = |items: Vec<(SubmittedSegment, bool)>, word_count: usize, is_compute: bool| {
         let capacity = if word_count == 0 { 0 } else { word_count + items.len() - 1 };
@@ -579,6 +583,9 @@ fn pump(s: &mut State) -> u32 {
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
+            if !segment.overlay_captures.is_empty() {
+                overlays.borrow_mut().push_slice(segment.exec_frame, &segment.overlay_captures);
+            }
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
@@ -700,6 +707,27 @@ fn pump(s: &mut State) -> u32 {
                     }
                 }
                 any_commands = true;
+            }
+            // The overlays over the upscale this segment ends with, made of
+            // the draws executed before it in this title frame.
+            if let Some(ref target) = segment.overlay_replay {
+                let caps = overlays.borrow_mut().take(segment.exec_frame);
+                if let Some(overlay) = super::wire_overlay::replay_stream(&caps, target) {
+                    let resolved = super::memory::collecting_into(&mut o.pins, || {
+                        overlay.resolved(|va, len, root_view| {
+                            if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
+                        })
+                    });
+                    // The segment ends with the upscale and a full barrier.
+                    let (words, bytes) = match resolved {
+                        Some(wb) => wb,
+                        None => overlay.into_prefixed_batch(Vec::new()),
+                    };
+                    batch_words.extend_from_slice(&words);
+                    keep_bytes.push(bytes);
+                    any_commands = true;
+                    prev_wrote_buf = false;
+                }
             }
             o.segments.push(segment);
         }
@@ -844,8 +872,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     upload_viewed();
     let mut s = state();
     let mut cadence_frame = None;
+    let exec_frame = crate::frame::current();
     for &list in lists {
         for mut segment in crate::list::metal::segments(list) {
+            segment.exec_frame = exec_frame;
             if segment.stream.has_dispatch_cadence() {
                 segment.cadence_frame = *cadence_frame.get_or_insert_with(crate::frame::current);
             }

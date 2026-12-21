@@ -210,6 +210,13 @@ pub(crate) struct Segment {
     /// do not force re-resolution.
     pub(crate) unmap_epoch: u64,
     pub(crate) grow_epoch: u64,
+    /// `MACBOX_WIRE_OVERLAY` / `MACBOX_HAIR_OVERLAY`: the draws recorded in
+    /// this segment kept for an overlay, gathered in GPU submission order
+    /// by `metal::queue`.
+    pub(crate) overlay_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
+    /// The upscale this segment ends with: `metal::queue` replays the
+    /// gathered overlay draws right after it.
+    pub(crate) overlay_replay: Option<crate::metal::wire_overlay::Target>,
 }
 
 impl Segment {
@@ -904,12 +911,15 @@ pub(crate) struct SubmittedSegment {
     segment: Arc<Segment>,
     /// Guest frame of this ExecuteCommandLists call, even if waits delay encoding.
     pub(crate) cadence_frame: u64,
+    /// Guest frame of this ExecuteCommandLists call, for any segment
+    /// (overlay draws are replayed with their own frame's upscale).
+    pub(crate) exec_frame: u64,
 }
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { segment, cadence_frame: 0 }
+        Self { segment, cadence_frame: 0, exec_frame: 0 }
     }
 }
 
@@ -3225,7 +3235,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
-                    if !hide_wires(p) {
+                    if !r.wire_skip(p, &|s| s.draw(kind, first, vertices, instances, first_instance)) {
                         r.current.stream.draw(kind, first, vertices, instances, first_instance);
                         r.conservative_repeat(p, |s| s.draw(kind, first, vertices, instances, first_instance));
                     }
@@ -3285,7 +3295,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                         s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
                         s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                     };
-                    if !hide_wires(p) {
+                    if !r.wire_skip(p, &emit) {
                         emit(&mut r.current.stream);
                         r.conservative_repeat(p, emit);
                     }
@@ -3300,7 +3310,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
-            if !hide_wires(p) {
+            if !r.wire_skip(p, &|s| s.draw_mesh([x, y, z], p.threads)) {
                 r.current.stream.draw_mesh([x, y, z], p.threads);
                 r.conservative_repeat(p, |s| s.draw_mesh([x, y, z], p.threads));
             }
@@ -3433,6 +3443,24 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
+        // `MACBOX_WIRE_OVERLAY=1` / `MACBOX_HAIR_OVERLAY=1`: the frame's
+        // kept draws at the output size, over the upscaled colour, replayed
+        // by `metal::queue` right after this segment in GPU submission
+        // order (`crate::metal::wire_overlay`).
+        let overlay = crate::metal::wire_overlay::any_on() && target.usage & 3 == 3;
+        if overlay && let Some(ref d) = depth {
+            r.current.overlay_replay = Some(crate::metal::wire_overlay::Target {
+                dst_handle: target.handle,
+                dst_resource_id: target.resource_id,
+                dst_format: target.format,
+                depth_resource_id: d.resource_id,
+                input: desc.input_size,
+                output: desc.output_size,
+                jitter: desc.jitter,
+                reversed: desc.flags & 0x8 != 0,
+                near: desc.near_plane,
+            });
+        }
         target.gpu_wrote();
         r.undiscard(target.handle);
         r.current.keep.push(color);
@@ -3442,6 +3470,11 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(rx) = reactive { r.current.keep.push(rx); }
         r.current.keep.push(target);
         r.note_texback(desc.output);
+        if r.current.overlay_replay.is_some() {
+            // End the segment here, so the replay runs before anything
+            // recorded after the upscale in this list (post-processing).
+            r.close_with(Vec::new());
+        }
     });
     true
 }
@@ -3495,6 +3528,62 @@ fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
 }
 
 impl Recording {
+    /// Whether the G-buffer skips this draw of `p`: `MACBOX_HIDE_WIRES=1`,
+    /// or `MACBOX_WIRE_OVERLAY=1` kept it (`emit` records the draw itself)
+    /// for the overlay after the upscaler (`crate::metal::wire_overlay`),
+    /// unless `MACBOX_WIRE_OVERLAY_KEEP=1`. Call right after `bind_draw`.
+    fn wire_skip(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) -> bool {
+        use crate::metal::wire_overlay::{self, Kind};
+        if hide_wires(p) {
+            return true;
+        }
+        let Some(kind) = p.overlay_kind else { return false };
+        if !p.has_wire_overlay() {
+            return false;
+        }
+        let heaps = self.heap_handles();
+        let mut s = crate::metal::Stream::default();
+        self.overlay_vertex_buffers(p, &mut s);
+        for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
+            if *stage != RenderStage::Fragment {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
+        }
+        emit(&mut s);
+        self.current.overlay_captures.push(Arc::new(wire_overlay::Capture { pipeline: p, kind, viewports: self.viewports.clone(), stream: s }));
+        kind == Kind::Wire && !p.overlay_listed && !wire_overlay::keep()
+    }
+
+    /// An overlay draw's vertex buffers (pipeline `p`'s input layout
+    /// slots, as `bind_draw` binds them) into `s`.
+    fn overlay_vertex_buffers(&mut self, p: &crate::pipeline::metal::MetalPipeline, s: &mut crate::metal::Stream) {
+        if p.vertex_slots == 0 {
+            return;
+        }
+        let zeros = crate::metal::pages::zeros().unwrap_or(0);
+        let mut fixes = Vec::new();
+        let mut buffers = Vec::new();
+        for slot in 0..16u32 {
+            if p.vertex_slots & (1 << slot) == 0 {
+                continue;
+            }
+            let v = self.vertex[slot as usize].filter(|v| v.address != 0);
+            let place = v.and_then(|v| Some((self.translate_cached(v.address, u64::from(v.size))?, v)));
+            buffers.push(match place {
+                Some((pl, v)) => {
+                    fixes.push((buffers.len(), v.address, u64::from(v.size)));
+                    (slot, pl.handle, pl.offset, v.stride)
+                }
+                None => (slot, zeros, 0, 0),
+            });
+        }
+        s.vertex_buffers(&buffers);
+        for (k, va, len) in fixes {
+            s.fix_place(2 + 4 * k, 3 + 4 * k, va, len);
+        }
+    }
+
     /// Repeats a just-emitted draw (`emit`) at [`conservative_offsets`]
     /// when pipeline `p` asked for conservative rasterization, then
     /// restores the viewports.
@@ -5123,7 +5212,7 @@ impl Recording {
                 }
             }
         };
-        if !hide_wires(p) {
+        if !self.wire_skip(p, &emit) {
             emit(&mut self.current.stream);
             self.conservative_repeat(p, emit);
         }
