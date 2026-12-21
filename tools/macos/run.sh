@@ -166,6 +166,9 @@ if [ "$MACBOX_GPU" = metal ]; then
     d MACBOX_METAL_RT_COMPRESS 0
     d MACBOX_METAL_AMORTIZE_VIEW_PRUNE 1
     d MACBOX_METAL_CLEAN_VERIFY 1
+    # Once per frame is not enough when the GPU rewrites a typed buffer's
+    # source within the frame: lights and shadows then flicker (#221).
+    d MACBOX_METAL_SHADOW_GPU_SYNC 1
     export WINEDLLPATH="$BRIDGE${WINEDLLPATH:+:$WINEDLLPATH}"
 fi
 
