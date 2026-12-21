@@ -19,6 +19,8 @@ pub(crate) mod rt;
 mod rt_bench;
 pub(crate) mod stream;
 pub(crate) mod texture;
+pub(crate) mod hair_overlay;
+pub(crate) mod shader_list;
 pub(crate) mod wire_overlay;
 #[cfg(test)]
 mod tests;
@@ -734,7 +736,14 @@ impl Metal {
     /// (a DXIL container) with the bridge's wire overlay fragment program
     /// (graphics kind flag `0x100`): one `R16Float` target, additive
     /// blending, no depth, no indirect command buffers.
+    #[cfg(all(test, macbox_dxc_metal))]
     pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+        self.overlay_pipeline(first, mesh, topology, &[])
+    }
+
+    /// [`Metal::wire_overlay_pipeline`] for a vertex program with an input
+    /// layout (`inputs`, as [`Metal::render_pipeline`] takes it).
+    pub(crate) fn overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64, inputs: &[VertexInput]) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let targets = RenderTargets {
             colors: [format::mtl::R16_FLOAT, 0, 0, 0, 0, 0, 0, 0],
@@ -758,8 +767,8 @@ impl Metal {
             alpha_to_coverage: 0,
             topology: targets.topology,
             blend: targets.blend,
-            inputs: 0,
-            input: [VertexInput::default(); 16],
+            inputs: inputs.len().min(16) as u64,
+            input: std::array::from_fn(|i| inputs.get(i).copied().unwrap_or_default()),
             ok: 0,
             handle: 0,
             threads: [0; 3],

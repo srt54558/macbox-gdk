@@ -7269,6 +7269,7 @@ fn the_wire_overlay_darkens_the_output_only_where_the_scene_is_behind() {
         s.end_pass();
         s.barrier();
         let target = wire_overlay::Target {
+            dst_handle: dst.handle,
             dst_resource_id: dst.resource_id,
             dst_format: format::mtl::R32_UINT,
             depth_resource_id: depth.resource_id,
@@ -7299,3 +7300,189 @@ fn the_wire_overlay_darkens_the_output_only_where_the_scene_is_behind() {
     }
     m.release(pipeline);
 }
+
+/// `MACBOX_WIRE_OVERLAY_EXTRA_SHADERS` picks vertex pipelines with an
+/// input layout too: the overlay variant reads its vertex buffer through
+/// Metal's vertex fetch, as the replayed draw binds it, and darkens only
+/// what it covers (the left half).
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn an_overlay_pipeline_with_an_input_layout_reads_the_replayed_vertex_buffer() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "an_overlay_pipeline_with_an_input_layout_reads_the_replayed_vertex_buffer";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let vertex = with_root_signature(DRAW_INPUT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let mut position = VertexInput { format: 29, ..Default::default() };
+    position.name[..9].copy_from_slice(b"position0");
+    let pipeline = match m.overlay_pipeline(&vertex, false, 3, &[position]) {
+        Ok(h) => h,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("overlay pipeline: {e}"),
+    };
+    const IN: u32 = 64;
+    const OUT: u32 = 96;
+    let white = 256u32 | 256 << 9 | 256 << 18 | 16 << 27;
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let corners = [[-1.0f32, 1.0], [0.0, 1.0], [-1.0, -1.0], [0.0, 1.0], [0.0, -1.0], [-1.0, -1.0]];
+    for (i, c) in corners.iter().enumerate() {
+        memory.bytes()[i * 12..i * 12 + 4].copy_from_slice(&c[0].to_le_bytes());
+        memory.bytes()[i * 12 + 4..i * 12 + 8].copy_from_slice(&c[1].to_le_bytes());
+    }
+    let depth = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: IN.into(), height: IN.into(), usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth");
+    let dst = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::R32_UINT, width: OUT.into(), height: OUT.into(), usage: 1 | 2, storage: 0, ..Default::default() })
+        .expect("output");
+    let mut rows = vec![white; (OUT * OUT) as usize];
+    m.texture_region(dst.handle, true, (OUT, OUT), rows.as_mut_ptr().cast(), OUT as usize * 4);
+    let mut draw = Stream::default();
+    draw.vertex_buffers(&[(0, w.handle, 0, 12)]);
+    draw.draw(3, 0, 6, 1, 0);
+    let mut s = Stream::default();
+    let d = stream::Attachment { texture: depth.handle, load: 1, ..Default::default() };
+    s.pass(&[], Some((d, 0.0)), None, (IN, IN), 1, 1);
+    s.end_pass();
+    s.barrier();
+    let target = wire_overlay::Target {
+        dst_handle: dst.handle,
+        dst_resource_id: dst.resource_id,
+        dst_format: format::mtl::R32_UINT,
+        depth_resource_id: depth.resource_id,
+        input: [IN, IN],
+        output: [OUT, OUT],
+        jitter: [0.0; 2],
+        reversed: true,
+        near: 0.1,
+    };
+    let viewports = [[0.0, 0.0, IN as f32, IN as f32, 0.0, 1.0]];
+    let items = [wire_overlay::Item { pipeline, raster: Default::default(), viewports: &viewports, draw: &draw }];
+    wire_overlay::record(&mut s, m, &target, &items).expect("recorded");
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    m.texture_region(dst.handle, false, (OUT, OUT), rows.as_mut_ptr().cast(), OUT as usize * 4);
+    let wrong = rows
+        .iter()
+        .enumerate()
+        .filter(|&(i, &v)| {
+            let x = i as u32 % OUT;
+            if x < OUT / 2 - 1 { v == white } else if x > OUT / 2 { v != white } else { false }
+        })
+        .count();
+    assert_eq!(wrong, 0, "{wrong} pixels wrong (left half darkened, right half kept)");
+    for h in [depth.handle, dst.handle, w.handle, pipeline] {
+        m.release(h);
+    }
+}
+
+/// `MACBOX_HAIR_OVERLAY`: a strand (a 3-pixel column of coverage at the
+/// output size) over an upscaled image with a dark, beaded core (a white
+/// gap every 4 rows), a grey smear on either side and a white background.
+/// The refinement darkens the gaps inside the strand toward the core,
+/// lightens the smear outside it, leaves the core and the background
+/// alone, and changes nothing where the scene is in front of the strand.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colours() {
+    use gdk_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+    let name = "the_hair_overlay_fills_strand_gaps_and_fades_smear_from_the_images_own_colours";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let first = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let pipeline = match m.overlay_pipeline(&first, true, 3, &[]) {
+        Ok(h) => h,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("overlay pipeline: {e}"),
+    };
+    const IN: u32 = 64;
+    const OUT: u32 = 96;
+    // Grey `x` (< 2) as RGB9E5 with exponent 16 (steps of 1/256).
+    let grey = |x: f32| {
+        let v = (x * 256.0).round() as u32;
+        v | v << 9 | v << 18 | 16 << 27
+    };
+    let unpack = |v: u32| (v & 511) as f32 * (((v >> 27) as f32) - 24.0).exp2();
+    // Strand coverage: input columns 20..22, output columns 30..33.
+    let strand = |x: u32| (30..33).contains(&x);
+    let image = |x: u32, y: u32| {
+        if strand(x) {
+            if y % 4 == 0 { 1.0 } else { 0.2 }
+        } else if (28..30).contains(&x) || (33..35).contains(&x) {
+            0.6
+        } else {
+            1.0
+        }
+    };
+    let cfg = hair_overlay::Config::for_test();
+    for in_front in [false, true] {
+        let depth = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: IN.into(), height: IN.into(), usage: 1 | 4, storage: 2, ..Default::default() })
+            .expect("depth");
+        let dst = m
+            .texture(TextureArgs { kind: 2, format: format::mtl::R32_UINT, width: OUT.into(), height: OUT.into(), usage: 1 | 2, storage: 0, ..Default::default() })
+            .expect("output");
+        let before: Vec<u32> = (0..OUT * OUT).map(|i| grey(image(i % OUT, i / OUT))).collect();
+        let mut rows = before.clone();
+        m.texture_region(dst.handle, true, (OUT, OUT), rows.as_mut_ptr().cast(), OUT as usize * 4);
+        let mut draw = Stream::default();
+        draw.draw_mesh([1, 1, 1], [1, 1, 1]);
+        let mut s = Stream::default();
+        let d = stream::Attachment { texture: depth.handle, load: 1, ..Default::default() };
+        s.pass(&[], Some((d, if in_front { 0.25 } else { 0.0 })), None, (IN, IN), 1, 1);
+        s.end_pass();
+        s.barrier();
+        let target = wire_overlay::Target {
+            dst_handle: dst.handle,
+            dst_resource_id: dst.resource_id,
+            dst_format: format::mtl::R32_UINT,
+            depth_resource_id: depth.resource_id,
+            input: [IN, IN],
+            output: [OUT, OUT],
+            jitter: [0.0; 2],
+            reversed: true,
+            near: 0.1,
+        };
+        let viewports = [[20.0, 0.0, 2.0, IN as f32, 0.0, 1.0]];
+        let items = [wire_overlay::Item { pipeline, raster: Default::default(), viewports: &viewports, draw: &draw }];
+        let draws = hair_overlay::record_with(&mut s, m, &target, &items, &cfg).expect("recorded");
+        assert_eq!(draws, 4, "the default 2x2 sub-pixel draws");
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        m.texture_region(dst.handle, false, (OUT, OUT), rows.as_mut_ptr().cast(), OUT as usize * 4);
+        let at = |x: u32, y: u32| unpack(rows[(y * OUT + x) as usize]);
+        if in_front {
+            assert_eq!(rows, before, "the scene in front: nothing changes");
+        } else {
+            // Rows away from the top and bottom edges.
+            for y in 8..OUT - 8 {
+                if y % 4 == 0 {
+                    assert!(at(31, y) < 0.6, "gap at row {y}: {} not filled toward the core", at(31, y));
+                } else {
+                    assert!((at(31, y) - 0.2).abs() < 0.02, "core at row {y}: {} changed", at(31, y));
+                }
+                for x in [29, 33] {
+                    assert!(at(x, y) > 0.62, "smear at ({x}, {y}): {} not lightened", at(x, y));
+                    assert!(at(x, y) <= 1.0 + 1e-3, "smear at ({x}, {y}): {} beyond the window's range", at(x, y));
+                }
+                for x in (0..28).chain(35..OUT) {
+                    assert_eq!(rows[(y * OUT + x) as usize], before[(y * OUT + x) as usize], "background at ({x}, {y}) changed");
+                }
+            }
+        }
+        for h in [depth.handle, dst.handle] {
+            m.release(h);
+        }
+    }
+    m.release(pipeline);
+}
+

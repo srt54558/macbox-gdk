@@ -260,6 +260,13 @@ pub(crate) struct MetalPipeline {
     /// for its overlay variant ([`MetalPipeline::wire_overlay`]).
     overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
     overlay: std::sync::OnceLock<Option<Handle>>,
+    /// Which output-resolution overlay its draws are kept for, if any: a
+    /// conservative scene (wire) pipeline, or one a local shader list
+    /// names (`MACBOX_WIRE_OVERLAY_EXTRA_SHADERS`,
+    /// `MACBOX_HAIR_OVERLAY_SHADERS`).
+    pub(crate) overlay_kind: Option<crate::metal::wire_overlay::Kind>,
+    /// Picked by a list: its draws stay in the G-buffer too.
+    pub(crate) overlay_listed: bool,
 }
 
 /// A render pipeline as the bridge made it, owned by the title pipelines
@@ -281,6 +288,7 @@ struct OverlaySrc {
     first: Vec<u8>,
     mesh: bool,
     topology: u64,
+    inputs: Vec<VertexInput>,
 }
 
 impl SharedRender {
@@ -543,12 +551,13 @@ impl MetalPipeline {
             return None;
         };
         let started = std::time::Instant::now();
-        let built = crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology));
+        let built = crate::metal::metal().map(|m| m.overlay_pipeline(&src.first, src.mesh, src.topology, &src.inputs));
         let h = match built {
             Some(Ok(h)) => {
                 tracing::warn!(
                     first = %self.stages.first().map(|(s, _)| s.hash.to_string()).unwrap_or_default(),
                     mesh = src.mesh,
+                    kind = ?self.overlay_kind,
                     build_ms = started.elapsed().as_millis() as u64,
                     "metal: wire overlay variant made (MACBOX_WIRE_OVERLAY)"
                 );
@@ -1130,6 +1139,8 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     overlay_src: std::sync::Mutex::new(None),
                     overlay: std::sync::OnceLock::new(),
+                    overlay_kind: None,
+                    overlay_listed: false,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -1181,7 +1192,6 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let topology = targets.topology;
         let rect_gs_src = if !is_mesh
             && inputs.is_empty()
             && geometry.is_none()
@@ -1233,8 +1243,40 @@ impl MetalPipeline {
         // `MACBOX_WIRE_OVERLAY=1`: a scene (wire) pipeline the overlay can
         // replay (no geometry stage, no input layout) keeps its first program.
         let scene = raster.scene && !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory;
-        let overlay_src = (scene && crate::metal::wire_overlay::on() && geometry.is_none() && inputs.is_empty())
-            .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology }));
+        // A local shader list may name more (`MACBOX_WIRE_OVERLAY_EXTRA_SHADERS`,
+        // `MACBOX_HAIR_OVERLAY_SHADERS`); those may have an input layout.
+        let (overlay_kind, overlay_listed) = {
+            use crate::metal::{hair_overlay, wire_overlay};
+            let first_hash = stages[0].0.hash.as_str();
+            let pixel_hash = stages.iter().find(|(_, v)| *v == Visibility::Pixel).map(|(s, _)| s.hash.as_str());
+            let others: Vec<&str> = stages.iter().skip(1).filter(|(_, v)| *v != Visibility::Pixel).map(|(s, _)| s.hash.as_str()).collect();
+            let listed = |l: Option<&crate::metal::shader_list::ShaderList>| {
+                !writes_tex_uavs && !writes_buf_uavs && !writes_title_memory && l.is_some_and(|l| l.matches(first_hash, pixel_hash, &others))
+            };
+            if geometry.is_some() {
+                (None, false)
+            } else if hair_overlay::on() && listed(hair_overlay::list()) {
+                (Some(wire_overlay::Kind::Hair), true)
+            } else if wire_overlay::on() && scene && inputs.is_empty() {
+                (Some(wire_overlay::Kind::Wire), false)
+            } else if wire_overlay::on() && listed(wire_overlay::extra_list()) {
+                (Some(wire_overlay::Kind::Wire), true)
+            } else {
+                (None, false)
+            }
+        };
+        if overlay_listed {
+            tracing::warn!(
+                first = %stages[0].0.hash,
+                kind = ?overlay_kind,
+                mesh = is_mesh,
+                inputs = inputs.len(),
+                "metal: pipeline picked by an overlay shader list"
+            );
+        }
+        let overlay_src = overlay_kind.map(|_| {
+            Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology, inputs: inputs.clone() })
+        });
         let threads = render.threads;
         // Only the pipeline log says whether it was shared.
         #[cfg(not(feature = "diagnostics"))]
@@ -1263,6 +1305,8 @@ impl MetalPipeline {
             static_samplers,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: std::sync::OnceLock::new(),
+            overlay_kind,
+            overlay_listed,
         }))
     }
 }

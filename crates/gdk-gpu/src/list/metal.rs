@@ -210,6 +210,13 @@ pub(crate) struct Segment {
     /// do not force re-resolution.
     pub(crate) unmap_epoch: u64,
     pub(crate) grow_epoch: u64,
+    /// `MACBOX_WIRE_OVERLAY` / `MACBOX_HAIR_OVERLAY`: the draws recorded in
+    /// this segment kept for an overlay, gathered in GPU submission order
+    /// by `metal::queue`.
+    pub(crate) overlay_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
+    /// The upscale this segment ends with: `metal::queue` replays the
+    /// gathered overlay draws right after it.
+    pub(crate) overlay_replay: Option<crate::metal::wire_overlay::Target>,
 }
 
 impl Segment {
@@ -904,12 +911,15 @@ pub(crate) struct SubmittedSegment {
     segment: Arc<Segment>,
     /// Guest frame of this ExecuteCommandLists call, even if waits delay encoding.
     pub(crate) cadence_frame: u64,
+    /// Guest frame of this ExecuteCommandLists call, for any segment
+    /// (overlay draws are replayed with their own frame's upscale).
+    pub(crate) exec_frame: u64,
 }
 
 impl SubmittedSegment {
     pub(crate) fn new(segment: Arc<Segment>) -> Self {
         segment.in_flight.fetch_add(1, Ordering::AcqRel);
-        Self { segment, cadence_frame: 0 }
+        Self { segment, cadence_frame: 0, exec_frame: 0 }
     }
 }
 
@@ -3433,25 +3443,23 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
-        // `MACBOX_WIRE_OVERLAY=1`: the frame's wires at the output size,
-        // over the upscaled colour (`crate::metal::wire_overlay`).
-        if crate::metal::wire_overlay::on()
-            && let Some(ref d) = depth
-            && target.usage & 3 == 3
-        {
-            crate::metal::wire_overlay::replay(
-                &mut r.current.stream,
-                &crate::metal::wire_overlay::Target {
-                    dst_resource_id: target.resource_id,
-                    dst_format: target.format,
-                    depth_resource_id: d.resource_id,
-                    input: desc.input_size,
-                    output: desc.output_size,
-                    jitter: desc.jitter,
-                    reversed: desc.flags & 0x8 != 0,
-                    near: desc.near_plane,
-                },
-            );
+        // `MACBOX_WIRE_OVERLAY=1` / `MACBOX_HAIR_OVERLAY=1`: the frame's
+        // kept draws at the output size, over the upscaled colour, replayed
+        // by `metal::queue` right after this segment in GPU submission
+        // order (`crate::metal::wire_overlay`).
+        let overlay = crate::metal::wire_overlay::any_on() && target.usage & 3 == 3;
+        if overlay && let Some(ref d) = depth {
+            r.current.overlay_replay = Some(crate::metal::wire_overlay::Target {
+                dst_handle: target.handle,
+                dst_resource_id: target.resource_id,
+                dst_format: target.format,
+                depth_resource_id: d.resource_id,
+                input: desc.input_size,
+                output: desc.output_size,
+                jitter: desc.jitter,
+                reversed: desc.flags & 0x8 != 0,
+                near: desc.near_plane,
+            });
         }
         target.gpu_wrote();
         r.undiscard(target.handle);
@@ -3462,6 +3470,11 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(rx) = reactive { r.current.keep.push(rx); }
         r.current.keep.push(target);
         r.note_texback(desc.output);
+        if r.current.overlay_replay.is_some() {
+            // End the segment here, so the replay runs before anything
+            // recorded after the upscale in this list (post-processing).
+            r.close_with(Vec::new());
+        }
     });
     true
 }
@@ -3520,14 +3533,17 @@ impl Recording {
     /// for the overlay after the upscaler (`crate::metal::wire_overlay`),
     /// unless `MACBOX_WIRE_OVERLAY_KEEP=1`. Call right after `bind_draw`.
     fn wire_skip(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) -> bool {
+        use crate::metal::wire_overlay::{self, Kind};
         if hide_wires(p) {
             return true;
         }
-        if !p.raster.scene || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() {
+        let Some(kind) = p.overlay_kind else { return false };
+        if !p.has_wire_overlay() {
             return false;
         }
         let heaps = self.heap_handles();
         let mut s = crate::metal::Stream::default();
+        self.overlay_vertex_buffers(p, &mut s);
         for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
             if *stage != RenderStage::Fragment {
                 s.args(*stage, heaps, args);
@@ -3535,8 +3551,37 @@ impl Recording {
             }
         }
         emit(&mut s);
-        crate::metal::wire_overlay::push(p, self.viewports.clone(), s);
-        !crate::metal::wire_overlay::keep()
+        self.current.overlay_captures.push(Arc::new(wire_overlay::Capture { pipeline: p, kind, viewports: self.viewports.clone(), stream: s }));
+        kind == Kind::Wire && !p.overlay_listed && !wire_overlay::keep()
+    }
+
+    /// An overlay draw's vertex buffers (pipeline `p`'s input layout
+    /// slots, as `bind_draw` binds them) into `s`.
+    fn overlay_vertex_buffers(&mut self, p: &crate::pipeline::metal::MetalPipeline, s: &mut crate::metal::Stream) {
+        if p.vertex_slots == 0 {
+            return;
+        }
+        let zeros = crate::metal::pages::zeros().unwrap_or(0);
+        let mut fixes = Vec::new();
+        let mut buffers = Vec::new();
+        for slot in 0..16u32 {
+            if p.vertex_slots & (1 << slot) == 0 {
+                continue;
+            }
+            let v = self.vertex[slot as usize].filter(|v| v.address != 0);
+            let place = v.and_then(|v| Some((self.translate_cached(v.address, u64::from(v.size))?, v)));
+            buffers.push(match place {
+                Some((pl, v)) => {
+                    fixes.push((buffers.len(), v.address, u64::from(v.size)));
+                    (slot, pl.handle, pl.offset, v.stride)
+                }
+                None => (slot, zeros, 0, 0),
+            });
+        }
+        s.vertex_buffers(&buffers);
+        for (k, va, len) in fixes {
+            s.fix_place(2 + 4 * k, 3 + 4 * k, va, len);
+        }
     }
 
     /// Repeats a just-emitted draw (`emit`) at [`conservative_offsets`]

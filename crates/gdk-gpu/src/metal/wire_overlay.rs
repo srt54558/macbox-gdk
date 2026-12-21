@@ -33,9 +33,22 @@
 //!   the replay (1, default), add it (-1, if the sign is wrong), or keep it (0).
 //! - `MACBOX_WIRE_OVERLAY_REPLAY=0` (debugging): keep the draws (and skip
 //!   them in the G-buffer) but never replay them.
+//! - `MACBOX_WIRE_OVERLAY_EXTRA_SHADERS=<path>`: a local shader hash list
+//!   ([`super::shader_list`]) of more pipelines to overlay beside the
+//!   conservative scene rule (other thin-geometry variants). Their draws
+//!   always stay in the G-buffer too.
+//! - `MACBOX_OVERLAY_TOGGLE=<path>` (A/B): while that file exists, no
+//!   overlay (wire or hair) is drawn; checked at each upscale.
+//!
+//! Draws are kept on the recorded segment and gathered in GPU submission
+//! order by [`super::queue`]'s pump ([`Pending`]), which replays the ones
+//! executed in the same title frame right after the segment that ends with
+//! the upscale; older ones (a frame without an upscale) are dropped. The
+//! darkening blends in Reinhard space (`v / (1 + v)`), so partly covered
+//! pixels against a bright sky stay smooth after tone mapping.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::stream::{Attachment, RenderStage, Stream};
 use super::{Handle, Metal, Object, TextureArgs};
@@ -100,7 +113,7 @@ fn config() -> &'static Config {
 
 /// Sub-pixel offsets (output pixels) of the `n` draws per wire: 1, a 2x2
 /// grid or a 3x3 grid, centred on the pixel.
-fn sample_offsets(n: u32) -> Vec<(f32, f32)> {
+pub(crate) fn sample_offsets(n: u32) -> Vec<(f32, f32)> {
     let grid = match n {
         0 | 1 => 1,
         2..=4 => 2,
@@ -133,41 +146,115 @@ pub(crate) fn keep() -> bool {
     config().keep
 }
 
-/// A wire draw kept for the overlay.
-struct Capture {
-    pipeline: &'static MetalPipeline,
-    viewports: Vec<[f32; 6]>,
-    stream: Stream,
+/// `MACBOX_WIRE_OVERLAY_EXTRA_SHADERS`: the extra pipelines' list, read once.
+pub(crate) fn extra_list() -> Option<&'static super::shader_list::ShaderList> {
+    static L: OnceLock<Option<super::shader_list::ShaderList>> = OnceLock::new();
+    L.get_or_init(|| super::shader_list::ShaderList::from_env("MACBOX_WIRE_OVERLAY_EXTRA_SHADERS")).as_ref()
 }
 
-/// Wire draws recorded since the last upscale. More than this many means
-/// no upscale is taking them (the title does not use one): the oldest go.
+/// Whether any overlay records draws.
+pub(crate) fn any_on() -> bool {
+    on() || super::hair_overlay::on()
+}
+
+/// `MACBOX_OVERLAY_TOGGLE=<path>`: whether that file exists now.
+fn paused() -> bool {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| std::env::var("MACBOX_OVERLAY_TOGGLE").ok().filter(|p| !p.trim().is_empty()).map(|p| super::shader_list::host_path(p.trim())))
+        .as_ref()
+        .is_some_and(|p| p.exists())
+}
+
+/// Which overlay a pipeline's draws go to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Darkened toward a flat colour (wires, cables, ropes).
+    Wire,
+    /// Edges refined with colour from the image (hair strands).
+    Hair,
+}
+
+/// A draw kept for an overlay: its pipeline, the title's viewports (scene
+/// size) and its non-pixel stages' arguments and the draw itself.
+pub(crate) struct Capture {
+    pub(crate) pipeline: &'static MetalPipeline,
+    pub(crate) kind: Kind,
+    pub(crate) viewports: Vec<[f32; 6]>,
+    pub(crate) stream: Stream,
+}
+
+// SAFETY: read only once made; the stream's buffers are plain data.
+unsafe impl Send for Capture {}
+// SAFETY: as above.
+unsafe impl Sync for Capture {}
+
+/// Draws gathered since the last replay. More than this many means no
+/// upscale is taking them: the oldest half goes.
 const MOST: usize = 8192;
 
-static PENDING: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
-
 /// Counters: draws kept, upscales that replayed, draws replayed, draws
-/// dropped (too many pending, or no variant).
+/// dropped (too many pending, no variant, or from an older frame).
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static REPLAYS: AtomicU64 = AtomicU64::new(0);
 static REPLAYED: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps a wire draw: `stream` holds its non-pixel stages' arguments and
-/// the draw; `viewports` are the title's at the scene's size.
-pub(crate) fn push(pipeline: &'static MetalPipeline, viewports: Vec<[f32; 6]>, stream: Stream) {
-    KEPT.fetch_add(1, Ordering::Relaxed);
-    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    if p.len() >= MOST {
-        let n = p.len() / 2;
-        p.drain(..n);
-        DROPPED.fetch_add(n as u64, Ordering::Relaxed);
+/// The draws of executed segments in GPU submission order, each with the
+/// title frame of its `ExecuteCommandLists`; owned by the queue's state.
+pub(crate) struct Pending<T = Arc<Capture>> {
+    draws: Vec<(u64, T)>,
+}
+
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self::new()
     }
-    p.push(Capture { pipeline, viewports, stream });
+}
+
+impl<T> Pending<T> {
+    pub(crate) const fn new() -> Self {
+        Self { draws: Vec::new() }
+    }
+
+    /// Adds the draws a segment executed in title frame `frame` recorded.
+    pub(crate) fn push_slice(&mut self, frame: u64, captures: &[T])
+    where
+        T: Clone,
+    {
+        KEPT.fetch_add(captures.len() as u64, Ordering::Relaxed);
+        for c in captures {
+            if self.draws.len() >= MOST {
+                let n = self.draws.len() / 2;
+                self.draws.drain(..n);
+                DROPPED.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            self.draws.push((frame, c.clone()));
+        }
+    }
+
+    /// Takes every draw for an upscale executed in title frame `frame`:
+    /// those of that frame, or, when none is, of the newest frame before
+    /// it (the frame counter can be read late), else of the nearest later
+    /// one; the rest are dropped.
+    pub(crate) fn take(&mut self, frame: u64) -> Vec<T> {
+        let draws = std::mem::take(&mut self.draws);
+        let newest = draws.iter().map(|&(f, _)| f).filter(|&f| f <= frame).max().or_else(|| draws.iter().map(|&(f, _)| f).min());
+        let n = draws.len();
+        let kept: Vec<T> = draws.into_iter().filter(|&(f, _)| Some(f) == newest).map(|(_, c)| c).collect();
+        DROPPED.fetch_add((n - kept.len()) as u64, Ordering::Relaxed);
+        kept
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.draws.is_empty()
+    }
 }
 
 /// What the overlay draws over: the upscaler's output and the scene depth.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Target {
+    pub(crate) dst_handle: Handle,
     pub(crate) dst_resource_id: u64,
     pub(crate) dst_format: u64,
     pub(crate) depth_resource_id: u64,
@@ -179,18 +266,19 @@ pub(crate) struct Target {
     pub(crate) near: f32,
 }
 
-/// The coverage target, per output size.
-fn coverage(m: &Metal, w: u32, h: u32) -> Option<Object> {
-    static TEX: Mutex<Option<(u32, u32, Object)>> = Mutex::new(None);
-    let mut t = TEX.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((tw, th, o)) = *t
-        && (tw, th) == (w, h)
+/// A coverage target per overlay (`slot`), per output size; `format` an
+/// `MTLPixelFormat` (an `R16Float` coverage or a copy of the output).
+pub(crate) fn scratch(m: &Metal, slot: usize, format: u64, w: u32, h: u32) -> Option<Object> {
+    static TEX: [Mutex<Option<(u32, u32, u64, Object)>>; 4] = [const { Mutex::new(None) }; 4];
+    let mut t = TEX[slot].lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((tw, th, tf, o)) = *t
+        && (tw, th, tf) == (w, h, format)
     {
         return Some(o);
     }
     let made = m.texture(TextureArgs {
         kind: 2, // MTLTextureType2D
-        format: super::format::mtl::R16_FLOAT,
+        format,
         width: u64::from(w),
         height: u64::from(h),
         depth: 1,
@@ -202,7 +290,7 @@ fn coverage(m: &Metal, w: u32, h: u32) -> Option<Object> {
         ..Default::default()
     })?;
     // An older one may still be in flight: it stays (sizes rarely change).
-    *t = Some((w, h, made));
+    *t = Some((w, h, format, made));
     Some(made)
 }
 
@@ -237,17 +325,27 @@ static inline uint pack_rgb9e5(float3 v) {
     uint b = min(511u, uint(floor(c.b / denom + 0.5f)));
     return r | (g << 9u) | (b << 18u) | (uint(clamp(exp_shared, 0, 31)) << 27u);
 }
+// Blend partial coverage in Reinhard space (`v / (1 + v)`): sub-pixel wire
+// edges against a bright linear-HDR sky stay smooth after tone mapping.
+static inline float3 blend_wire(float3 v, float3 target, float c) {
+    float3 vt = max(v, float3(0.0f));
+    float3 d = max(min(v, target), float3(0.0f));
+    float3 tv = vt / (1.0f + vt);
+    float3 td = d / (1.0f + d);
+    float3 tm = mix(tv, min(tv, td), c);
+    return min(v, tm / max(1.0f - tm, 1e-4f));
+}
 kernel void main_cs(constant A &a [[buffer(2)]], uint2 p [[thread_position_in_grid]]) {
     if (any(p >= a.size)) return;
     float c = saturate(float(a.cov.read(p).r) * a.gain);
     if (c <= 0.0f) return;
 #if DST_UINT
     float3 v = unpack_rgb9e5(a.dst.read(p).r);
-    v = mix(v, min(v, a.color.rgb), c);
+    v = blend_wire(v, a.color.rgb, c);
     a.dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);
 #else
     float4 v = a.dst.read(p);
-    v.rgb = mix(v.rgb, min(v.rgb, a.color.rgb), c);
+    v.rgb = blend_wire(v.rgb, a.color.rgb, c);
     a.dst.write(v, p);
 #endif
 }
@@ -269,55 +367,60 @@ fn resolve_pipeline(m: &Metal, packed: bool) -> Option<Handle> {
     })
 }
 
-fn put_u64(b: &mut [u8], at: usize, v: u64) {
+pub(crate) fn put_u64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put_f32(b: &mut [u8], at: usize, v: f32) {
+pub(crate) fn put_f32(b: &mut [u8], at: usize, v: f32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put_u32(b: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put_u32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Records the overlay for the wire draws kept since the last upscale into
-/// `s`, right after the upscale into the target; false when there was
-/// nothing to draw (or no pipeline for it).
-pub(crate) fn replay(s: &mut Stream, t: &Target) -> bool {
-    let caps = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+/// The overlay stream for the draws `caps` (gathered for one upscale) over
+/// target `t`: wires, then hair; `None` when there is nothing to draw,
+/// `MACBOX_OVERLAY_TOGGLE` pauses the overlays, or a pipeline is missing.
+pub(crate) fn replay_stream(caps: &[Arc<Capture>], t: &Target) -> Option<Stream> {
     // `MACBOX_WIRE_OVERLAY_REPLAY=0` (debugging): keep and drop, no replay.
     static REPLAY: OnceLock<bool> = OnceLock::new();
-    if caps.is_empty() || !*REPLAY.get_or_init(|| !std::env::var("MACBOX_WIRE_OVERLAY_REPLAY").is_ok_and(|v| v.trim() == "0")) {
-        return false;
+    if caps.is_empty() || !*REPLAY.get_or_init(|| !std::env::var("MACBOX_WIRE_OVERLAY_REPLAY").is_ok_and(|v| v.trim() == "0")) || paused() {
+        return None;
     }
-    let Some(m) = super::metal() else { return false };
-    let items: Vec<Item> = caps
-        .iter()
-        .filter_map(|c| {
-            Some(Item { pipeline: c.pipeline.wire_overlay()?, raster: c.pipeline.raster, viewports: &c.viewports, draw: &c.stream })
-        })
-        .collect();
-    DROPPED.fetch_add((caps.len() - items.len()) as u64, Ordering::Relaxed);
-    let Some(draws) = record(s, m, t, &items) else { return false };
+    let m = super::metal()?;
+    fn item(c: &Capture) -> Option<Item<'_>> {
+        Some(Item { pipeline: c.pipeline.wire_overlay()?, raster: c.pipeline.raster, viewports: &c.viewports, draw: &c.stream })
+    }
+    let wires: Vec<Item> = caps.iter().filter(|c| c.kind == Kind::Wire).filter_map(|c| item(c)).collect();
+    let hair: Vec<Item> = caps.iter().filter(|c| c.kind == Kind::Hair).filter_map(|c| item(c)).collect();
+    DROPPED.fetch_add((caps.len() - wires.len() - hair.len()) as u64, Ordering::Relaxed);
+    let mut s = Stream::default();
+    let wire_draws = if on() { record(&mut s, m, t, &wires).unwrap_or(0) } else { 0 };
+    let hair_draws = if super::hair_overlay::on() { super::hair_overlay::record(&mut s, m, t, &hair).unwrap_or(0) } else { 0 };
+    if wire_draws + hair_draws == 0 {
+        return None;
+    }
     let n = REPLAYS.fetch_add(1, Ordering::Relaxed) + 1;
-    let replayed = REPLAYED.fetch_add(items.len() as u64, Ordering::Relaxed) + items.len() as u64;
+    let items = (wires.len() + hair.len()) as u64;
+    let replayed = REPLAYED.fetch_add(items, Ordering::Relaxed) + items;
     if n == 1 || n % 600 == 0 {
         tracing::warn!(
             upscales = n,
-            wires_this_frame = items.len(),
-            overlay_draws = draws,
+            wires_this_frame = wires.len(),
+            hair_this_frame = hair.len(),
+            overlay_draws = wire_draws + hair_draws,
             kept = KEPT.load(Ordering::Relaxed),
             replayed,
             dropped = DROPPED.load(Ordering::Relaxed),
-            "metal: wire overlay"
+            "metal: thin-detail overlay"
         );
     }
-    true
+    Some(s)
 }
 
-/// One wire draw to replay: its overlay pipeline, raster state, the
-/// title's viewports (scene size) and its arguments and draw.
+/// One draw to replay: its overlay pipeline, raster state, the title's
+/// viewports (scene size) and its arguments and draw.
 pub(crate) struct Item<'a> {
     pub(crate) pipeline: Handle,
     pub(crate) raster: Raster,
@@ -325,22 +428,32 @@ pub(crate) struct Item<'a> {
     pub(crate) draw: &'a Stream,
 }
 
-/// Records the coverage pass of `items` and the resolve into the target;
-/// the draws recorded, `None` when there is nothing to draw or no target.
-pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> Option<u64> {
-    if items.is_empty() || t.input.contains(&0) || t.output.contains(&0) || t.depth_resource_id == 0 || t.dst_resource_id == 0 {
+/// How a coverage pass draws.
+pub(crate) struct Coverage<'a> {
+    /// The `R16Float` target it adds coverage to (cleared first).
+    pub(crate) target: Object,
+    /// Sub-pixel offsets (output pixels), each draw adding 1/N.
+    pub(crate) samples: &'a [(f32, f32)],
+    /// Relative depth tolerance.
+    pub(crate) bias: f32,
+    /// Fade-out view distance (0: off).
+    pub(crate) fade: f32,
+    /// 1 removes the upscaler's jitter, -1 adds it, 0 keeps it.
+    pub(crate) jitter: f32,
+}
+
+/// Records `items` drawn into `c.target` at the output size, depth tested
+/// against the scene: the draws recorded (`None`: nothing to draw).
+pub(crate) fn coverage_pass(s: &mut Stream, t: &Target, items: &[Item], c: &Coverage) -> Option<u64> {
+    if items.is_empty() || t.input.contains(&0) || t.output.contains(&0) || t.depth_resource_id == 0 || c.samples.is_empty() {
         return None;
     }
-    let cfg = config();
-    let packed = t.dst_format == super::format::mtl::R32_UINT;
     let (ow, oh) = (t.output[0], t.output[1]);
-    let cov = coverage(m, ow, oh)?;
-    let resolve = resolve_pipeline(m, packed)?;
     let sx = ow as f32 / t.input[0] as f32;
     let sy = oh as f32 / t.input[1] as f32;
     // The replay's viewport shift: the upscaler's output has no jitter.
-    let shift = [-cfg.jitter * t.jitter[0] * sx, -cfg.jitter * t.jitter[1] * sy];
-    let weight = 1.0 / cfg.samples.len() as f32;
+    let shift = [-c.jitter * t.jitter[0] * sx, -c.jitter * t.jitter[1] * sy];
+    let weight = 1.0 / c.samples.len() as f32;
     // struct WireArgs (metal-bridge.sh): depth, scale, offset, k, near,
     // fade, weight, flags.
     let mut frag = [0u8; 48];
@@ -349,30 +462,46 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
     put_f32(&mut frag, 12, 1.0 / sy);
     put_f32(&mut frag, 16, shift[0]);
     put_f32(&mut frag, 20, shift[1]);
-    put_f32(&mut frag, 24, if t.reversed { 1.0 + cfg.bias } else { cfg.bias * 0.02 });
+    put_f32(&mut frag, 24, if t.reversed { 1.0 + c.bias } else { c.bias * 0.02 });
     put_f32(&mut frag, 28, t.near);
-    put_f32(&mut frag, 32, if t.reversed && t.near > 0.0 { cfg.fade } else { 0.0 });
+    put_f32(&mut frag, 32, if t.reversed && t.near > 0.0 { c.fade } else { 0.0 });
     put_f32(&mut frag, 36, weight);
     put_u32(&mut frag, 40, u32::from(t.reversed));
-    let clear = Attachment { texture: cov.handle, level: 0, slice: 0, load: 1, store: 0 };
+    let clear = Attachment { texture: c.target.handle, level: 0, slice: 0, load: 1, store: 0 };
     s.pass(&[(clear, [0.0; 4])], None, None, (ow, oh), 1, 1);
     let mut current = None;
     let mut draws = 0u64;
     let mut vps: Vec<[f32; 6]> = Vec::new();
+    let whole = [[0.0, 0.0, t.input[0] as f32, t.input[1] as f32, 0.0, 1.0]];
+    let mut scissor = None;
     for it in items {
         if current != Some(it.pipeline) {
             s.render_pipeline(it.pipeline, 0);
             s.args(RenderStage::Fragment, (0, 0), &frag);
-            s.scissors(&[[0, 0, ow, oh]]);
             current = Some(it.pipeline);
         }
         let r = it.raster;
         s.raster(r.cull, r.winding, r.fill, [0.0; 3], r.clip);
-        for &(ox, oy) in &cfg.samples {
+        let from = if it.viewports.is_empty() { &whole[..] } else { it.viewports };
+        // D3D draws nothing outside the viewport, Metal does (its scissor
+        // is the only clip): the first viewport's rectangle at the output
+        // size, without the sub-pixel shifts.
+        let v = from[0];
+        let x0 = (v[0] * sx).floor().clamp(0.0, ow as f32) as u32;
+        let y0 = (v[1] * sy).floor().clamp(0.0, oh as f32) as u32;
+        let x1 = ((v[0] + v[2]) * sx).ceil().clamp(0.0, ow as f32) as u32;
+        let y1 = ((v[1] + v[3]) * sy).ceil().clamp(0.0, oh as f32) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let rect = [x0, y0, x1 - x0, y1 - y0];
+        if scissor != Some(rect) {
+            s.scissors(&[rect]);
+            scissor = Some(rect);
+        }
+        for &(ox, oy) in c.samples {
             vps.clear();
-            vps.extend(
-                it.viewports.iter().map(|v| [v[0] * sx + shift[0] + ox, v[1] * sy + shift[1] + oy, v[2] * sx, v[3] * sy, v[4], v[5]]),
-            );
+            vps.extend(from.iter().map(|v| [v[0] * sx + shift[0] + ox, v[1] * sy + shift[1] + oy, v[2] * sx, v[3] * sy, v[4], v[5]]));
             s.viewports(&vps);
             s.append(it.draw);
             draws += 1;
@@ -380,6 +509,25 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
     }
     s.end_pass();
     s.barrier();
+    Some(draws)
+}
+
+/// Records the wire coverage pass of `items` and the darkening of the
+/// target; the draws recorded, `None` when there is nothing to draw.
+pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> Option<u64> {
+    if items.is_empty() || t.dst_resource_id == 0 {
+        return None;
+    }
+    let cfg = config();
+    let packed = t.dst_format == super::format::mtl::R32_UINT;
+    let (ow, oh) = (t.output[0], t.output[1]);
+    if ow == 0 || oh == 0 {
+        return None;
+    }
+    let cov = scratch(m, 0, super::format::mtl::R16_FLOAT, ow, oh)?;
+    let resolve = resolve_pipeline(m, packed)?;
+    let c = Coverage { target: cov, samples: &cfg.samples, bias: cfg.bias, fade: cfg.fade, jitter: cfg.jitter };
+    let draws = coverage_pass(s, t, items, &c)?;
     // struct A (RESOLVE_MSL): cov, dst, size, gain, pad, color.
     let mut args = [0u8; 48];
     put_u64(&mut args, 0, cov.resource_id);
@@ -407,5 +555,25 @@ mod tests {
         assert_eq!(nine.len(), 9);
         assert!(nine.iter().all(|&(x, y)| x.abs() < 0.5 && y.abs() < 0.5));
         assert!((nine.iter().map(|p| p.0).sum::<f32>()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pending_replays_one_frame_in_submission_order() {
+        let mut p = Pending::<u32>::new();
+        // A frame without an upscale leaves its draws behind.
+        p.push_slice(7, &[1, 2]);
+        // The next frame's lists run (G-buffer before the upscale).
+        p.push_slice(8, &[10, 20]);
+        p.push_slice(8, &[30]);
+        assert_eq!(p.take(8), vec![10, 20, 30], "this frame's draws, in order; the old frame's dropped");
+        assert!(p.is_empty());
+        // The frame counter read late (the upscale's frame is ahead): the
+        // newest frame's draws still go.
+        p.push_slice(9, &[40]);
+        assert_eq!(p.take(10), vec![40]);
+        // Only later frames' draws: the nearest one's.
+        p.push_slice(13, &[60]);
+        p.push_slice(12, &[50]);
+        assert_eq!(p.take(11), vec![50]);
     }
 }
