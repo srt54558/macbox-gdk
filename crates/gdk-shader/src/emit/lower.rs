@@ -156,6 +156,9 @@ pub(crate) struct Lowered {
     /// Written quad reads and quad swaps (`quad_swap`).
     #[cfg(test)]
     pub quad_calls: [usize; 2],
+    /// Written `waveActiveOp.i32` and `waveReadLaneAt.i32` calls.
+    #[cfg(test)]
+    pub wave_calls: [usize; 2],
     /// Written block indices of `dx.op.waveActiveBallot` calls.
     #[cfg(test)]
     pub wave_ballot_blocks: Vec<usize>,
@@ -2074,7 +2077,15 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        Ok(if float { self.as_int(r) } else { r })
+        let r = if float { self.as_int(r) } else { r };
+        // Of these a lane may take its own operand for the wave's result, as
+        // of a first lane: it then serves its own value, or finds none left.
+        let own_serves = prefix.is_none()
+            && matches!(
+                op,
+                Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And
+            );
+        Ok(if own_serves { self.helper_reads_own(x, r) } else { r })
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
@@ -2370,6 +2381,9 @@ impl<'a> Lower<'a> {
                 .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
+                .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            wave_calls: ["dx.op.waveActiveOp.i32", "dx.op.waveReadLaneAt.i32"]
                 .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             wave_ballot_blocks: self.s.m.written_call_blocks("dx.op.waveActiveBallot"),
@@ -4237,8 +4251,8 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
-    /// `v_readfirstlane_b32`'s result `first` of `own` in a pixel shader:
-    /// a helper lane takes its own value instead.
+    /// A wave read or idempotent wave reduction's result `first` of `own` in
+    /// a pixel shader: a helper lane takes its own value instead.
     ///
     /// On the console, whole-quad mode puts helper lanes in EXEC, so a
     /// waterfall loop (read the first lane's value, run the lanes with that
@@ -7905,7 +7919,8 @@ impl<'a> Lower<'a> {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
-                if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                let host_lane = self.mask_data == MaskData::Host && !matches!(lane, V::Const(_));
+                if host_lane {
                     self.s.flags |= flags::WAVE_OPS;
                 } else {
                     self.cross_lane(false)?;
@@ -7928,6 +7943,8 @@ impl<'a> Lower<'a> {
                 }
                 let lane = self.own_half_lane(lane);
                 let r = self.read_lane(a, lane);
+                // The first lane of a mask, spelled `s_ff1` and this.
+                let r = if host_lane { self.helper_reads_own(a, r) } else { r };
                 int(self, r)
             }
             "v_writelane_b32" => {

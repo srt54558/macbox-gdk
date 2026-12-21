@@ -100,3 +100,14 @@ V vs_count(uint id : SV_VertexID)
     v.position = corner(id);
     return v;
 }
+
+// Triangle `id / 3` of a grid of 64 by 64 cells of 4x4 pixels (a 256x256
+// target): one and a half pixels wide, so its quads are partly covered.
+V vs_small(uint id : SV_VertexID)
+{
+    uint cell = id / 3, c = id % 3;
+    float2 px = float2(cell % 64, cell / 64) * 4 + 1 + float2(c == 1 ? 1.5 : 0, c == 2 ? 1.5 : 0);
+    V v;
+    v.position = float4(px / 128 - 1, 0, 1);
+    return v;
+}

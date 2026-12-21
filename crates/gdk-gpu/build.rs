@@ -76,6 +76,7 @@ fn main() {
         ("vs_6_6", "vs_colour", "metal-draw-colour-vs.dxil"),
         ("ps_6_6", "ps_colour", "metal-draw-colour-ps.dxil"),
         ("vs_6_6", "vs_count", "metal-draw-count-vs.dxil"),
+        ("vs_6_6", "vs_small", "metal-draw-small-vs.dxil"),
     ] {
         compile(profile, entry, std::path::Path::new("src/metal/draw-test.hlsl"), dst);
     }
