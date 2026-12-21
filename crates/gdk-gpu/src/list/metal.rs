@@ -3225,7 +3225,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => {
-                    if !hide_wires(p) {
+                    if !r.wire_skip(p, &|s| s.draw(kind, first, vertices, instances, first_instance)) {
                         r.current.stream.draw(kind, first, vertices, instances, first_instance);
                         r.conservative_repeat(p, |s| s.draw(kind, first, vertices, instances, first_instance));
                     }
@@ -3285,7 +3285,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                         s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
                         s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                     };
-                    if !hide_wires(p) {
+                    if !r.wire_skip(p, &emit) {
                         emit(&mut r.current.stream);
                         r.conservative_repeat(p, emit);
                     }
@@ -3300,7 +3300,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
-            if !hide_wires(p) {
+            if !r.wire_skip(p, &|s| s.draw_mesh([x, y, z], p.threads)) {
                 r.current.stream.draw_mesh([x, y, z], p.threads);
                 r.conservative_repeat(p, |s| s.draw_mesh([x, y, z], p.threads));
             }
@@ -3433,6 +3433,26 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
+        // `MACBOX_WIRE_OVERLAY=1`: the frame's wires at the output size,
+        // over the upscaled colour (`crate::metal::wire_overlay`).
+        if crate::metal::wire_overlay::on()
+            && let Some(ref d) = depth
+            && target.usage & 3 == 3
+        {
+            crate::metal::wire_overlay::replay(
+                &mut r.current.stream,
+                &crate::metal::wire_overlay::Target {
+                    dst_resource_id: target.resource_id,
+                    dst_format: target.format,
+                    depth_resource_id: d.resource_id,
+                    input: desc.input_size,
+                    output: desc.output_size,
+                    jitter: desc.jitter,
+                    reversed: desc.flags & 0x8 != 0,
+                    near: desc.near_plane,
+                },
+            );
+        }
         target.gpu_wrote();
         r.undiscard(target.handle);
         r.current.keep.push(color);
@@ -3495,6 +3515,30 @@ fn conservative_grid(n: u32) -> Vec<(f32, f32)> {
 }
 
 impl Recording {
+    /// Whether the G-buffer skips this draw of `p`: `MACBOX_HIDE_WIRES=1`,
+    /// or `MACBOX_WIRE_OVERLAY=1` kept it (`emit` records the draw itself)
+    /// for the overlay after the upscaler (`crate::metal::wire_overlay`),
+    /// unless `MACBOX_WIRE_OVERLAY_KEEP=1`. Call right after `bind_draw`.
+    fn wire_skip(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) -> bool {
+        if hide_wires(p) {
+            return true;
+        }
+        if !p.raster.scene || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() {
+            return false;
+        }
+        let heaps = self.heap_handles();
+        let mut s = crate::metal::Stream::default();
+        for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
+            if *stage != RenderStage::Fragment {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
+        }
+        emit(&mut s);
+        crate::metal::wire_overlay::push(p, self.viewports.clone(), s);
+        !crate::metal::wire_overlay::keep()
+    }
+
     /// Repeats a just-emitted draw (`emit`) at [`conservative_offsets`]
     /// when pipeline `p` asked for conservative rasterization, then
     /// restores the viewports.
@@ -5123,7 +5167,7 @@ impl Recording {
                 }
             }
         };
-        if !hide_wires(p) {
+        if !self.wire_skip(p, &emit) {
             emit(&mut self.current.stream);
             self.conservative_repeat(p, emit);
         }
